@@ -7,7 +7,7 @@ enum PDFCleanup {
         guard !children.isEmpty, let clip, let shape = clip.pathContent else { return children }
         let outline = shape.path.cgPath
         let clipBounds = outline.boundingBoxOfPath
-        let paintedBounds = children.reduce(CGRect.null) { $0.union(paintedBounds($1)) }
+        let paintedBounds = children.reduce(CGRect.null) { $0.union(Self.paintedBounds($1)) }
         if clipBounds.contains(paintedBounds) {
             var rectangle = CGRect.zero
             if outline.isRect(&rectangle) { return children }
