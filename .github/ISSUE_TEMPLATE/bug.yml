@@ -1,0 +1,32 @@
+name: Bug report
+description: Describe a reproducible problem in Vecta.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove private paths, document names and private artwork from logs.
+        For security issues, follow [the security policy](https://github.com/Braylindorf/Vecta/security/policy).
+  - type: input
+    id: system
+    attributes:
+      label: Vecta version, macOS version and Apple chip
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Begin with a new document if possible. Include the document settings and the operation that triggers the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: artwork
+    attributes:
+      label: Artwork and file details
+      description: Include the tool, object type, artboard size, zoom, color mode, profiles and import or export options when relevant.

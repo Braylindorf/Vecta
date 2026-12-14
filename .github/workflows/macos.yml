@@ -1,0 +1,34 @@
+name: macOS
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          plutil -lint Resources/Info.plist
+      - name: Build Vecta and all test targets
+        run: swift build --disable-automatic-resolution -j 2 --build-tests
+      - name: Run the geometry, tools and file tests without a physical GPU
+        timeout-minutes: 5
+        run: swift test --disable-automatic-resolution -j 2 --skip-build --no-parallel --filter 'VectaGeometryTests|VectaToolsTests|VectaIOTests'
+      - name: Package and verify the local release
+        run: scripts/release.sh

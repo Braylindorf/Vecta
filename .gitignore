@@ -1,0 +1,17 @@
+.build/
+.build-*/
+build/
+.swiftpm/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+.DS_Store
+Benchmarks/results/
+*.dSYM/
+.env
+.env.*
+*.p12
+*.p8
+*.pem
+*.mobileprovision
+*.provisionprofile

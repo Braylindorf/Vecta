@@ -1,0 +1,27 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:0.89020,0.14902,0.21176,1.00000",
+      "extended-srgb:0.89020,0.14902,0.21176,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "pen-nib.png",
+          "name": "Opaque white glass"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
