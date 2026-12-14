@@ -261,7 +261,10 @@ struct MetalColorTests {
             let directions: [(Double, Double, Double)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (0, 1, 1), (1, 0, 1), (1, 1, 1)]
             var deltas: [Double] = []
             for (r, g, b) in directions {
-                let colors = (0...255).map { v in RGBAColor(r: r * Double(v) / 255, g: g * Double(v) / 255, b: b * Double(v) / 255) }
+                let colors = (0...255).map { (v: Int) -> RGBAColor in
+                    let value = Double(v)
+                    return RGBAColor(r: r * value / 255, g: g * value / 255, b: b * value / 255)
+                }
                 let labs = try engine.labs(colors)
                 for i in 1..<labs.count { deltas.append(labs[i].distance(to: labs[i - 1])) }
             }

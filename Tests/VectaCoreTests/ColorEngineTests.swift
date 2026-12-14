@@ -138,7 +138,12 @@ import VectaCore
 
     @Test func batchesMatchSingleConversions() throws {
         let engine = try ColorFixtures.engine()
-        let colors = (0..<50).map { i in RGBAColor(r: Double(i % 7) / 6, g: Double(i % 5) / 4, b: Double(i % 3) / 2) }
+        let colors = (0..<50).map { (i: Int) -> RGBAColor in
+            let red = Double(i % 7) / 6
+            let green = Double(i % 5) / 4
+            let blue = Double(i % 3) / 2
+            return RGBAColor(r: red, g: green, b: blue)
+        }
         let batch = try engine.separated(colors)
         for (color, separated) in zip(colors, batch) { #expect(try engine.separated(color) == separated) }
         let inks = batch.compactMap(\.inks)
@@ -192,7 +197,12 @@ import VectaCore
     }
 
     @Test func concurrentUseMatchesSerialResults() async throws {
-        let colors = (0..<20_000).map { i in RGBAColor(r: Double(i % 101) / 100, g: Double(i % 37) / 36, b: Double(i % 13) / 12) }
+        let colors = (0..<20_000).map { (i: Int) -> RGBAColor in
+            let red = Double(i % 101) / 100
+            let green = Double(i % 37) / 36
+            let blue = Double(i % 13) / 12
+            return RGBAColor(r: red, g: green, b: blue)
+        }
         let serial = try ColorFixtures.engine().separated(colors)
         let settings: [ColorSettings] = [ColorFixtures.generic, ColorSettings(mode: .cmyk, intent: .perceptual),
                                          ColorSettings(mode: .cmyk, blackPointCompensation: false)]
