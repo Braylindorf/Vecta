@@ -27,7 +27,7 @@ extension EditorSession {
         perform("New Group") { document, selection in
             let point: InsertionPoint
             if let selectedGroup, let parent = document.node(selectedGroup) {
-                point = .group(selectedGroup, index: parent.children.count - (parent.group?.isClipGroup == true ? 1 : 0))
+                point = .group(selectedGroup, index: parent.children.count)
             } else { point = .topOfLayer(layer) }
             guard document.insert([group], at: point) else { return false }
             selection.set([group.id])

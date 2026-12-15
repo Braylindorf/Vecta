@@ -47,6 +47,8 @@ enum SVGExporter {
         let document: Document
         let region: CGRect
         let only: Set<NodeID>?
+        let ancestors: Set<NodeID>
+        let crop: CGRect?
         let options: ExportOptions
         let precision: Int
         let toSRGB: ColorConversion?
@@ -59,8 +61,10 @@ enum SVGExporter {
             self.document = document
             self.region = region
             self.only = only
+            self.ancestors = Set(only?.flatMap { document.ancestors(of: $0) } ?? [])
+            if case .artboards = options.scope { crop = region } else { crop = nil }
             self.options = options
-            self.precision = clamp(options.precision, 0, 8)
+            self.precision = clamp(options.precision, 0, 12)
             let src = try document.colorSettings.rgbProfile.resolved(as: .rgb)
             let dst = try ColorProfile.sRGB.resolved(as: .rgb)
             self.toSRGB = src == dst ? nil : try ColorConversion.make(
@@ -73,8 +77,8 @@ enum SVGExporter {
             var bodyLines: [String] = []
 
             for layer in document.layers where layer.isVisible {
-                let childLines = try exportNodes(layer.children, included: only == nil, indent: "    ")
-                if only != nil && childLines.isEmpty { continue }
+                let childLines = try exportNodes(layer.children[...], included: only == nil, crop: crop, indent: "    ")
+                if (only != nil || crop != nil) && childLines.isEmpty { continue }
 
                 var attrs: [String] = []
                 let layerID = uniqueID(from: layer.name, fallback: "layer")
@@ -82,7 +86,7 @@ enum SVGExporter {
                 attrs.append("data-name=\"\(escapeXML(layer.name))\"")
                 attrs.append("data-vecta-layer=\"true\"")
                 if layer.opacity < 1 {
-                    attrs.append("opacity=\"\(fmt(clamp(layer.opacity, 0, 1)))\"")
+                    attrs.append("opacity=\"\(scalar(clamp(layer.opacity, 0, 1)))\"")
                 }
 
                 if childLines.isEmpty {
@@ -131,29 +135,27 @@ enum SVGExporter {
 
         // MARK: - Nodes
 
-        private func exportNodes(_ nodes: [Node], included: Bool, indent: String) throws -> [String] {
+        private func exportNodes(_ nodes: ArraySlice<Node>, included: Bool, crop: CGRect?, indent: String) throws -> [String] {
             var out: [String] = []
             for node in nodes {
-                out.append(contentsOf: try exportNode(node, included: included, indent: indent))
+                out.append(contentsOf: try exportNode(node, included: included, crop: crop, indent: indent))
             }
             return out
         }
 
-        private func exportNode(_ node: Node, included: Bool, indent: String) throws -> [String] {
+        private func exportNode(_ node: Node, included: Bool, crop: CGRect?, indent: String) throws -> [String] {
             guard node.isVisible else { return [] }
             let isIncluded = included || (only?.contains(node.id) ?? true)
-            if !isIncluded {
-                if case .group(let g) = node.content {
-                    return try exportNodes(g.children, included: false, indent: indent)
-                }
-                return []
-            }
+            guard isIncluded || ancestors.contains(node.id) else { return [] }
+            // A viewBox alone leaves disjoint objects editable in the exported file. Cull leaves
+            // individually so a group straddling two boards cannot leak its unrelated children.
+            if let crop, !node.isGroup, !crop.intersects(node.visualBounds) { return [] }
 
             switch node.content {
             case .path(let p):
                 return try exportPathNode(node, content: p, indent: indent)
             case .group(let g):
-                return try exportGroupNode(node, content: g, indent: indent)
+                return try exportGroupNode(node, content: g, included: isIncluded, crop: crop, indent: indent)
             case .text(let t):
                 return try exportTextNode(node, content: t, indent: indent)
             case .image(let img):
@@ -163,21 +165,25 @@ enum SVGExporter {
 
         // MARK: - Groups & clip groups
 
-        private func exportGroupNode(_ node: Node, content: GroupContent, indent: String) throws -> [String] {
-            var attrs = try commonNodeAttributes(for: node)
-            let childrenToExport: [Node]
-
-            if content.isClipGroup, let clip = content.children.last {
-                let clipID = registerClipPath(for: clip)
-                if let clipID { attrs.append("clip-path=\"url(#\(clipID))\"") }
-                childrenToExport = Array(content.children.dropLast())
-            } else {
-                childrenToExport = content.children
+        private func exportGroupNode(_ node: Node, content: GroupContent, included: Bool,
+                                     crop: CGRect?, indent: String) throws -> [String] {
+            let clip = content.isClipGroup ? content.children.last : nil
+            var childCrop = crop
+            if let crop {
+                let reach = node.appearance.effects.reduce(0) { $0 + $1.reach }
+                let padded = crop.insetBy(dx: -reach, dy: -reach)
+                childCrop = clip.map { padded.intersection($0.geometryBounds) } ?? padded
+                if childCrop?.isNull == true { return [] }
             }
+            let children = clip == nil ? content.children[...] : content.children.dropLast()
+            let childLines = try exportNodes(children, included: included, crop: childCrop, indent: indent + "  ")
+            guard !childLines.isEmpty else { return [] }
 
-            let childLines = try exportNodes(childrenToExport, included: true, indent: indent + "  ")
-            if childLines.isEmpty { return [] }
-
+            // Do not register filters or clip definitions for groups with no exported descendants.
+            var attrs = try commonNodeAttributes(for: node)
+            if let clip, let clipID = registerClipPath(for: clip) {
+                attrs.append("clip-path=\"url(#\(clipID))\"")
+            }
             let attrStr = attrs.isEmpty ? "" : " " + attrs.joined(separator: " ")
             var out: [String] = ["\(indent)<g\(attrStr)>"]
             out.append(contentsOf: childLines)
@@ -203,6 +209,17 @@ enum SVGExporter {
             guard !content.path.isEmpty else { return [] }
             let fills = node.appearance.fills.filter(\.isVisible)
             let strokes = node.appearance.strokes.filter { $0.isVisible && $0.width > 0 }
+
+            // Gradients move with the baked path. A second SVG rotation on a primitive would
+            // also rotate its userSpaceOnUse paint. Use the baked outline for those shapes.
+            var content = content
+            if fills.contains(where: { $0.paint.gradient != nil }) || strokes.contains(where: { $0.paint.gradient != nil }) {
+                switch content.liveShape {
+                case .rectangle(_, _, let angle), .ellipse(_, let angle):
+                    if angle != 0 { content.liveShape = nil }
+                default: break
+                }
+            }
 
             let canEmitSingleElement = fills.count <= 1
                 && strokes.count <= 1
@@ -315,7 +332,7 @@ enum SVGExporter {
                         }
                         if abs(rotation) > 1e-6 {
                             let deg = rotation * 180.0 / .pi
-                            shapeAttrs.append("transform=\"rotate(\(fmt(deg)) \(fmt(frame.midX)) \(fmt(frame.midY)))\"")
+                            shapeAttrs.append("transform=\"rotate(\(scalar(deg)) \(fmt(frame.midX)) \(fmt(frame.midY)))\"")
                         }
                         return "\(indent)<rect \(shapeAttrs.joined(separator: " "))\(suffix)/>"
                     }
@@ -334,7 +351,7 @@ enum SVGExporter {
                     ]
                     if abs(rotation) > 1e-6 {
                         let deg = rotation * 180.0 / .pi
-                        shapeAttrs.append("transform=\"rotate(\(fmt(deg)) \(fmt(frame.midX)) \(fmt(frame.midY)))\"")
+                        shapeAttrs.append("transform=\"rotate(\(scalar(deg)) \(fmt(frame.midX)) \(fmt(frame.midY)))\"")
                     }
                     return "\(indent)<ellipse \(shapeAttrs.joined(separator: " "))\(suffix)/>"
 
@@ -379,14 +396,14 @@ enum SVGExporter {
                 attrs.append("x=\"\(fmt(baseX))\"")
                 attrs.append("y=\"\(fmt(baseY))\"")
                 if !isPureTranslation {
-                    attrs.append("transform=\"matrix(\(fmt(t.a)) \(fmt(t.b)) \(fmt(t.c)) \(fmt(t.d)) \(fmt(t.tx)) \(fmt(t.ty)))\"")
+                    attrs.append("transform=\"matrix(\(scalar(t.a)) \(scalar(t.b)) \(scalar(t.c)) \(scalar(t.d)) \(fmt(t.tx)) \(fmt(t.ty)))\"")
                 }
             } else if !t.isIdentity {
-                attrs.append("transform=\"matrix(\(fmt(t.a)) \(fmt(t.b)) \(fmt(t.c)) \(fmt(t.d)) \(fmt(t.tx)) \(fmt(t.ty)))\"")
+                attrs.append("transform=\"matrix(\(scalar(t.a)) \(scalar(t.b)) \(scalar(t.c)) \(scalar(t.d)) \(fmt(t.tx)) \(fmt(t.ty)))\"")
             }
 
             attrs.append("font-family=\"\(escapeXML(family))\"")
-            attrs.append("font-size=\"\(fmt(baseRunStyle.size))\"")
+            attrs.append("font-size=\"\(scalar(baseRunStyle.size))\"")
             if let weight { attrs.append("font-weight=\"\(weight)\"") }
             if let fontStyle { attrs.append("font-style=\"\(fontStyle)\"") }
             if content.paragraph.alignment != .left {
@@ -399,7 +416,7 @@ enum SVGExporter {
             }
             if abs(baseRunStyle.tracking) > 1e-6 {
                 let ls = baseRunStyle.tracking / 1000.0 * baseRunStyle.size
-                attrs.append("letter-spacing=\"\(fmt(ls))\"")
+                attrs.append("letter-spacing=\"\(scalar(ls))\"")
             }
             if let deco { attrs.append("text-decoration=\"\(deco)\"") }
 
@@ -500,11 +517,11 @@ enum SVGExporter {
                 if let rs { spanAttrs.append("font-style=\"\(rs)\"") }
             }
             if abs(style.size - base.size) > 1e-6 {
-                spanAttrs.append("font-size=\"\(fmt(style.size))\"")
+                spanAttrs.append("font-size=\"\(scalar(style.size))\"")
             }
             if abs(style.tracking - base.tracking) > 1e-6 {
                 let ls = style.tracking / 1000.0 * style.size
-                spanAttrs.append("letter-spacing=\"\(fmt(ls))\"")
+                spanAttrs.append("letter-spacing=\"\(scalar(ls))\"")
             }
             if let runFill = style.fill {
                 spanAttrs.append(contentsOf: try fillAttributes(Fill(runFill), fillRule: .nonZero))
@@ -590,7 +607,7 @@ enum SVGExporter {
             attrs.append("width=\"\(fmt(content.size.width))\"")
             attrs.append("height=\"\(fmt(content.size.height))\"")
             if !isPureTranslation {
-                attrs.append("transform=\"matrix(\(fmt(t.a)) \(fmt(t.b)) \(fmt(t.c)) \(fmt(t.d)) \(fmt(t.tx)) \(fmt(t.ty)))\"")
+                attrs.append("transform=\"matrix(\(scalar(t.a)) \(scalar(t.b)) \(scalar(t.c)) \(scalar(t.d)) \(fmt(t.tx)) \(fmt(t.ty)))\"")
             }
             attrs.append("preserveAspectRatio=\"none\"")
             attrs.append("href=\"data:\(mime);base64,\(base64)\"")
@@ -637,7 +654,7 @@ enum SVGExporter {
                 }
             }
             if node.opacity < 1 {
-                attrs.append("opacity=\"\(fmt(clamp(node.opacity, 0, 1)))\"")
+                attrs.append("opacity=\"\(scalar(clamp(node.opacity, 0, 1)))\"")
             }
             if node.blendMode != .normal {
                 attrs.append("style=\"mix-blend-mode:\(SVGColor.cssBlendMode(node.blendMode))\"")
@@ -659,13 +676,13 @@ enum SVGExporter {
                 }
                 let effAlpha = clamp(c.a * fill.opacity, 0, 1)
                 if effAlpha < 1 - 1e-6 {
-                    attrs.append("fill-opacity=\"\(fmt(effAlpha))\"")
+                    attrs.append("fill-opacity=\"\(scalar(effAlpha))\"")
                 }
             case .gradient(let g):
                 let id = try registerGradient(g)
                 attrs.append("fill=\"url(#\(id))\"")
                 if fill.opacity < 1 - 1e-6 {
-                    attrs.append("fill-opacity=\"\(fmt(clamp(fill.opacity, 0, 1)))\"")
+                    attrs.append("fill-opacity=\"\(scalar(clamp(fill.opacity, 0, 1)))\"")
                 }
             }
             if fillRule == .evenOdd {
@@ -685,16 +702,16 @@ enum SVGExporter {
                 }
                 let effAlpha = clamp(c.a * stroke.opacity, 0, 1)
                 if effAlpha < 1 - 1e-6 {
-                    attrs.append("stroke-opacity=\"\(fmt(effAlpha))\"")
+                    attrs.append("stroke-opacity=\"\(scalar(effAlpha))\"")
                 }
             case .gradient(let g):
                 let id = try registerGradient(g)
                 attrs.append("stroke=\"url(#\(id))\"")
                 if stroke.opacity < 1 - 1e-6 {
-                    attrs.append("stroke-opacity=\"\(fmt(clamp(stroke.opacity, 0, 1)))\"")
+                    attrs.append("stroke-opacity=\"\(scalar(clamp(stroke.opacity, 0, 1)))\"")
                 }
             }
-            attrs.append("stroke-width=\"\(fmt(stroke.width))\"")
+            attrs.append("stroke-width=\"\(scalar(stroke.width))\"")
             if stroke.cap != .butt {
                 attrs.append("stroke-linecap=\"\(stroke.cap.rawValue)\"")
             }
@@ -702,13 +719,13 @@ enum SVGExporter {
                 attrs.append("stroke-linejoin=\"\(stroke.join.rawValue)\"")
             }
             if stroke.join == .miter && abs(stroke.miterLimit - 4) > 1e-6 {
-                attrs.append("stroke-miterlimit=\"\(fmt(stroke.miterLimit))\"")
+                attrs.append("stroke-miterlimit=\"\(scalar(stroke.miterLimit))\"")
             }
             if !stroke.dashes.isEmpty {
-                let dashStr = stroke.dashes.map { fmt($0) }.joined(separator: " ")
+                let dashStr = stroke.dashes.map { scalar($0) }.joined(separator: " ")
                 attrs.append("stroke-dasharray=\"\(dashStr)\"")
                 if abs(stroke.dashPhase) > 1e-6 {
-                    attrs.append("stroke-dashoffset=\"\(fmt(stroke.dashPhase))\"")
+                    attrs.append("stroke-dashoffset=\"\(scalar(stroke.dashPhase))\"")
                 }
             }
             return attrs
@@ -729,7 +746,7 @@ enum SVGExporter {
                     lines.append("    <radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(fmt(gradient.start.x))\" cy=\"\(fmt(gradient.start.y))\" r=\"\(fmt(r))\">")
                 } else {
                     let deg = atan2(dy, dx) * 180.0 / .pi
-                    let gt = "translate(\(fmt(gradient.start.x)) \(fmt(gradient.start.y))) rotate(\(fmt(deg))) scale(1 \(fmt(max(gradient.aspectRatio, 0.0001))))"
+                    let gt = "translate(\(fmt(gradient.start.x)) \(fmt(gradient.start.y))) rotate(\(scalar(deg))) scale(1 \(scalar(max(gradient.aspectRatio, 0.0001))))"
                     lines.append("    <radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"0\" cy=\"0\" r=\"\(fmt(r))\" gradientTransform=\"\(gt)\">")
                 }
             }
@@ -750,12 +767,12 @@ enum SVGExporter {
         }
 
         private func stopElement(offset: Double, color: RGBAColor) throws -> String {
-            var attrs = ["offset=\"\(fmt(clamp(offset, 0, 1)))\"", "stop-color=\"\(try sRGBHex(for: color))\""]
+            var attrs = ["offset=\"\(scalar(clamp(offset, 0, 1)))\"", "stop-color=\"\(try sRGBHex(for: color))\""]
             if let inks = color.inks {
                 attrs.append("data-vecta-stop-ink=\"\(escapeXMLAttr(SVGColor.formatInk(inks)))\"")
             }
             if color.a < 1 - 1e-6 {
-                attrs.append("stop-opacity=\"\(fmt(clamp(color.a, 0, 1)))\"")
+                attrs.append("stop-opacity=\"\(scalar(clamp(color.a, 0, 1)))\"")
             }
             return "      <stop \(attrs.joined(separator: " "))/>"
         }
@@ -765,33 +782,33 @@ enum SVGExporter {
             for effect in effects {
                 switch effect {
                 case .gaussianBlur(let radius) where radius > 0:
-                    primitives.append("      <feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"\(fmt(radius))\"/>")
+                    primitives.append("      <feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"\(scalar(radius))\"/>")
                 case .dropShadow(let offset, let blur, let color):
                     var attrs = [
                         "dx=\"\(fmt(offset.x))\"",
                         "dy=\"\(fmt(offset.y))\"",
-                        "stdDeviation=\"\(fmt(max(0, blur)))\"",
+                        "stdDeviation=\"\(scalar(max(0, blur)))\"",
                         "flood-color=\"\(try sRGBHex(for: color))\"",
                     ]
                     if let inks = color.inks {
                         attrs.append("data-vecta-flood-ink=\"\(escapeXMLAttr(SVGColor.formatInk(inks)))\"")
                     }
                     if color.a < 1 - 1e-6 {
-                        attrs.append("flood-opacity=\"\(fmt(clamp(color.a, 0, 1)))\"")
+                        attrs.append("flood-opacity=\"\(scalar(clamp(color.a, 0, 1)))\"")
                     }
                     primitives.append("      <feDropShadow \(attrs.joined(separator: " "))/>")
                 case .outerGlow(let blur, let color):
                     var attrs = [
                         "dx=\"0\"",
                         "dy=\"0\"",
-                        "stdDeviation=\"\(fmt(max(0, blur)))\"",
+                        "stdDeviation=\"\(scalar(max(0, blur)))\"",
                         "flood-color=\"\(try sRGBHex(for: color))\"",
                     ]
                     if let inks = color.inks {
                         attrs.append("data-vecta-flood-ink=\"\(escapeXMLAttr(SVGColor.formatInk(inks)))\"")
                     }
                     if color.a < 1 - 1e-6 {
-                        attrs.append("flood-opacity=\"\(fmt(clamp(color.a, 0, 1)))\"")
+                        attrs.append("flood-opacity=\"\(scalar(clamp(color.a, 0, 1)))\"")
                     }
                     primitives.append("      <feDropShadow \(attrs.joined(separator: " "))/>")
                 default:
@@ -830,12 +847,23 @@ enum SVGExporter {
         }
 
         private func fmt(_ value: Double) -> String {
+            decimal(value, places: precision)
+        }
+
+        // Decimal Places controls drawing coordinates. Rounding paint and transform values
+        // to whole numbers can hide artwork or collapse a transform.
+        private func scalar(_ value: Double) -> String {
+            decimal(value, places: 12)
+        }
+
+        private func decimal(_ value: Double, places: Int) -> String {
             guard value.isFinite else { return "0" }
-            let scale = pow(10.0, Double(precision))
-            let rounded = (value * scale).rounded() / scale
+            if let integer = Int64(exactly: value) { return String(integer) }
+            let scale = pow(10.0, Double(places))
+            let scaled = value * scale
+            let rounded = scaled.isFinite ? scaled.rounded() / scale : value
             if rounded == 0 { return "0" }
-            if precision == 0 { return String(Int64(rounded)) }
-            var s = String(format: "%.*f", precision, rounded)
+            var s = String(format: "%.*f", places, rounded)
             if s.contains(".") {
                 while s.last == "0" { s.removeLast() }
                 if s.last == "." { s.removeLast() }

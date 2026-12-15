@@ -4,7 +4,9 @@ Draw a mark, turn it into a poster, and prepare the same artwork for screen and 
 Vecta is a native vector illustration app for Apple silicon Macs. Edit Bézier curves
 on a Metal canvas, work across artboards, and preview how your colors will print.
 
-**[Vecta 1.0.0 on GitHub](https://github.com/Braylindorf/Vecta/releases/tag/v1.0.0) · macOS 26 or later · Apple silicon · [Apache 2.0](LICENSE)**
+**[Download Vecta 1.1.0](https://github.com/Braylindorf/Vecta/releases/download/v1.1.0/Vecta-1.1.0-arm64.zip)** · [What’s new](https://github.com/Braylindorf/Vecta/releases/tag/v1.1.0) · [Latest release](https://github.com/Braylindorf/Vecta/releases/latest)
+
+Apple silicon · macOS 26 or later · [Apache 2.0](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png">
@@ -13,14 +15,15 @@ on a Metal canvas, work across artboards, and preview how your colors will print
 
 ## Install a packaged build
 
-Get [Vecta-1.0.0-arm64.zip](https://github.com/Braylindorf/Vecta/releases/download/v1.0.0/Vecta-1.0.0-arm64.zip)
-and the [SHA-256 checksum](https://github.com/Braylindorf/Vecta/releases/download/v1.0.0/Vecta-1.0.0-arm64.zip.sha256)
-from the same release. In the download folder, verify the ZIP, extract it and check the app.
+Download the [Mac app](https://github.com/Braylindorf/Vecta/releases/download/v1.1.0/Vecta-1.1.0-arm64.zip)
+and its [SHA-256 checksum](https://github.com/Braylindorf/Vecta/releases/download/v1.1.0/Vecta-1.1.0-arm64.zip.sha256).
+Run these checks in your download folder.
 
 ```sh
-shasum -a 256 -c Vecta-1.0.0-arm64.zip.sha256
-ditto -x -k Vecta-1.0.0-arm64.zip Vecta-1.0.0
-codesign --verify --deep --strict Vecta-1.0.0/Vecta.app
+version=1.1.0
+shasum -a 256 -c "Vecta-$version-arm64.zip.sha256" &&
+  ditto -x -k "Vecta-$version-arm64.zip" "Vecta-$version" &&
+  codesign --verify --deep --strict "Vecta-$version/Vecta.app"
 ```
 
 If both checks pass, drag Vecta.app to Applications. The app is signed ad hoc. It has
@@ -52,7 +55,11 @@ if a numbered file already exists.
 
 ## Build from source
 
-Install Xcode 26 or later with Swift 6.2 or later, select it as your active toolchain
+Download the [1.1.0 source ZIP](https://github.com/Braylindorf/Vecta/releases/download/v1.1.0/Vecta-1.1.0-source.zip)
+and its [SHA-256 checksum](https://github.com/Braylindorf/Vecta/releases/download/v1.1.0/Vecta-1.1.0-source.zip.sha256).
+Verify the ZIP with `shasum -a 256 -c Vecta-1.1.0-source.zip.sha256` before extracting it.
+
+Use Xcode 26 or later with Swift 6.2 or later. Select it as your active toolchain
 and complete first-launch setup. From the folder containing `Package.swift`, run
 
 ```sh
@@ -60,7 +67,7 @@ scripts/bundle.sh release
 open build/Vecta.app
 ```
 
-SwiftPM fetches [PrismColor 1.0.0](https://github.com/Braylindorf/PrismColor/tree/v1.0.0)
+SwiftPM fetches [PrismColor 1.1.0](https://github.com/Braylindorf/PrismColor/tree/v1.1.0)
 on the first build. Everything else uses Apple frameworks. The optional Metal
 toolchain precompiles shaders. Without it, Vecta compiles them at runtime.
 

@@ -129,6 +129,12 @@ final class GeometryStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var shapes: [Key: Entry] = [:]
+    // Dictionary indices don't survive removal. Walk the keys backwards in bounded batches so
+    // lookups and inserts can run between batches without copying the dictionary.
+    private var keys: [Key] = []
+    private let evictionQueue: DispatchQueue
+    private var sweep: (oldest: Int, remaining: Int)?
+    private var nextOldest: Int?
     private var generation = 0
     private var bytes = 0
     /// Bytes inserted since the last eviction pass, and whether one was asked for.
@@ -136,6 +142,10 @@ final class GeometryStore: @unchecked Sendable {
     private var evictionRequested = false
     /// Above this many bytes of flattened geometry, entries unused by recent builds are dropped.
     static let budget = 384 << 20
+
+    init(evictionQueue: DispatchQueue = DispatchQueue(label: "Vecta geometry eviction", qos: .utility)) {
+        self.evictionQueue = evictionQueue
+    }
 
     /// Looks up many keys under one lock, marking hits as used by the current build.
     func lookup(_ keys: [Key]) -> [Lookup] {
@@ -150,35 +160,59 @@ final class GeometryStore: @unchecked Sendable {
     func insert(_ results: [(Key, FlatShape?)]) {
         lock.lock(); defer { lock.unlock() }
         for (key, shape) in results {
-            if let old = shapes[key]?.shape { bytes -= old.byteSize }
-            shapes[key] = Entry(shape, generation)
+            if let old = shapes.updateValue(Entry(shape, generation), forKey: key) {
+                bytes -= old.shape?.byteSize ?? 0
+            } else {
+                keys.append(key)
+            }
             bytes += shape?.byteSize ?? 0
             inserted += shape?.byteSize ?? 0
         }
     }
 
-    /// Starts a new build. When asked to, when over budget, or once a quarter of the cache (and at least
-    /// 16 MB) was inserted since the last pass, entries that the last two builds did not look up and that
-    /// nothing else holds are dropped. Scene segments hold the shapes they were made from, so geometry on the
-    /// canvas stays cached however long it goes without a rebuild; shapes of old revisions and of scale buckets
-    /// no longer shown go. A pass walks the whole cache, so small edits never trigger one.
+    /// Start a build without sweeping old scale buckets on the input thread. Keep the last two builds
+    /// and any shapes held by scene segments. Multiple requests during a pass need just one follow-up.
     func beginGeneration() {
         lock.lock(); defer { lock.unlock() }
         generation += 1
         guard evictionRequested || bytes > Self.budget || inserted > max(16 << 20, bytes / 4) else { return }
         evictionRequested = false
         inserted = 0
-        let oldest = generation - 2
-        var kept: [Key: Entry] = [:]
-        kept.reserveCapacity(shapes.count)
-        for (key, entry) in shapes {
-            if entry.generation >= oldest || (entry.shape != nil && !isKnownUniquelyReferenced(&entry.shape)) {
-                kept[key] = entry
-            } else {
-                bytes -= entry.shape?.byteSize ?? 0
-            }
+        guard generation > 2, !keys.isEmpty else { return }
+        if sweep != nil {
+            nextOldest = generation - 2
+            return
         }
-        shapes = kept
+        sweep = (generation - 2, keys.count)
+        evictionQueue.async { [weak self] in
+            while self?.evictBatch() == true {}
+        }
+    }
+
+    /// Newly inserted keys and survivors already examined may move into the cleared slot.
+    /// Both are safe to skip until the next pass. Recheck recency and ownership under the lock.
+    private func evictBatch() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let pass = sweep else { return false }
+        let lower = max(0, pass.remaining - 256)
+        for i in (lower..<pass.remaining).reversed() {
+            let key = keys[i]
+            guard let entry = shapes[key], entry.generation < pass.oldest,
+                  entry.shape == nil || isKnownUniquelyReferenced(&entry.shape) else { continue }
+            bytes -= entry.shape?.byteSize ?? 0
+            shapes[key] = nil
+            keys.swapAt(i, keys.count - 1)
+            keys.removeLast()
+        }
+        if lower > 0 {
+            sweep = (pass.oldest, lower)
+        } else if let nextOldest {
+            sweep = (nextOldest, keys.count)
+            self.nextOldest = nil
+        } else {
+            sweep = nil
+        }
+        return sweep != nil
     }
 
     /// Makes the next build run an eviction pass (a scale bucket's scene was dropped).
@@ -190,6 +224,11 @@ final class GeometryStore: @unchecked Sendable {
     func removeAll() {
         lock.lock(); defer { lock.unlock() }
         shapes.removeAll()
+        keys.removeAll()
+        sweep?.remaining = 0
+        nextOldest = nil
+        evictionRequested = false
+        inserted = 0
         bytes = 0
     }
 

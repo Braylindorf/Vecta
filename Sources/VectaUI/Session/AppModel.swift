@@ -17,6 +17,8 @@ public final class AppModel {
     @ObservationIgnored public var openStartWindow: (() -> Void)?
     @ObservationIgnored public var closeStartWindow: (() -> Void)?
 
+    @ObservationIgnored var openingFiles: [URL: Task<EditorSession?, Never>] = [:]
+
     public init() {}
 
     public func session(_ id: UUID) -> EditorSession? { sessions.first { $0.id == id } }

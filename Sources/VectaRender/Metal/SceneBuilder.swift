@@ -16,8 +16,11 @@ final class SceneBuilder {
     let minimumSize: Double
     let maxExtent: Double
     private let isolatedAncestors: Set<NodeID>
+    private let selectionAncestors: Set<NodeID>
     /// Nodes whose live-transform or hidden status changed: segments holding them are rebuilt.
     private var dirty: Set<NodeID> = []
+    /// Patch only transitions between live transform sets. A visibility change needs the normal diff.
+    private var canPatch = false
     /// The chain table was reset: segments that use a live chain are rebuilt.
     private var resetChains = false
     var counts = SceneCounts()
@@ -39,12 +42,14 @@ final class SceneBuilder {
     /// Builds a scene. Safe to call off the main thread. `cache` holds what the last build at this request's
     /// options made; only what changed since is rebuilt. Pass a fresh cache for a one-off build.
     static func build(_ request: SceneRequest, context: MetalContext, store: GeometryStore, cache: SceneCache = SceneCache()) -> Scene {
-        cache.lock.lock(); defer { cache.lock.unlock() }
+        cache.lock.lock()
+        defer { cache.compactPatches = false; cache.lock.unlock() }
         return SceneBuilder(request: request, context: context, store: store, cache: cache).build()
     }
 
     private init(request: SceneRequest, context: MetalContext, store: GeometryStore, cache: SceneCache) {
         self.request = request
+        selectionAncestors = Set(request.only?.flatMap { request.document.ancestors(of: $0) } ?? [])
         self.context = context
         self.store = store
         self.cache = cache
@@ -70,6 +75,7 @@ final class SceneBuilder {
         }
         let liveKeys = Set(request.live.keys)
         dirty = liveKeys.symmetricDifference(cache.live).union(request.hidden.symmetricDifference(cache.hidden))
+        canPatch = dirty.count >= 32 && request.hidden.isEmpty && cache.hidden.isEmpty
         if liveKeys != cache.live || !cache.refreshSlots(live: request.live) {
             cache.resetChains()
             resetChains = true
@@ -126,6 +132,7 @@ final class SceneBuilder {
 
     private enum Step {
         case reuse(Int, Range<Int>)
+        case patch(Int, Segment)
         case nested(Int, at: Int)
         case rebuild(Range<Int>)
     }
@@ -146,6 +153,7 @@ final class SceneBuilder {
 
         func matches(_ k: Int, _ pos: Int) -> Bool {
             let s = old[k]
+            if cache.compactPatches && s.patch != nil { return false }
             if let nested = s.nested { return new[pos].id == nested.node.id }
             guard pos + s.count <= new.count, !(resetChains && s.summary.usesChains) else { return false }
             let base = starts[k]
@@ -165,6 +173,15 @@ final class SceneBuilder {
             if k < old.count, matches(k, pos) {
                 if unmatched < pos { steps.append(.rebuild(unmatched..<pos)) }
                 if old[k].nested != nil { steps.append(.nested(k, at: pos)) } else { steps.append(.reuse(k, pos..<(pos + old[k].count))) }
+                pos += old[k].count
+                k += 1
+                unmatched = pos
+                continue
+            }
+            if canPatch, k < old.count, pos == starts[k], oldChildren.count == new.count,
+               let replacement = patch(old[k], start: pos, previous: oldChildren, current: new, context: context) {
+                if unmatched < pos { steps.append(.rebuild(unmatched..<pos)) }
+                steps.append(.patch(k, replacement))
                 pos += old[k].count
                 k += 1
                 unmatched = pos
@@ -195,7 +212,7 @@ final class SceneBuilder {
         var reused = Set<Int>()
         for step in steps {
             switch step {
-            case .reuse(let j, _), .nested(let j, _): reused.insert(j)
+            case .reuse(let j, _), .nested(let j, _), .patch(let j, _): reused.insert(j)
             case .rebuild: break
             }
         }
@@ -237,6 +254,10 @@ final class SceneBuilder {
             switch step {
             case .reuse(let j, _):
                 slots.append(old[j])
+            case .patch(_, let segment):
+                slots.append(segment)
+                counts.patchedSegments += 1
+                changed = true
             case .nested(let j, let at):
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let segment = updateNested(new[at], context: context, previous: old[j])
@@ -372,20 +393,11 @@ final class SceneBuilder {
                                                           requests: 0..<batch.requestCount))
         }
         let keep = prior?.node.id == node.id ? prior?.inner : nil
-        guard node.isVisible, !request.hidden.contains(node.id) else {
+        let included = context.included || (request.only?.contains(node.id) ?? true)
+        guard node.isVisible, !request.hidden.contains(node.id), included || selectionAncestors.contains(node.id) else {
             let state = NestedState(node: node, context: context, innerContext: context, inner: keep ?? ContainerState())
             return Segment(kind: .nested(state), count: 1, ops: [], summary: OpsSummary())
         }
-        let included = context.included || (request.only?.contains(node.id) ?? true)
-        guard included else {
-            // Not drawn itself, but a descendant may be.
-            let innerContext = BuildContext(chain: context.chain, depth: context.depth, dim: context.dim, included: false)
-            let inner = prior?.innerContext == innerContext ? keep ?? ContainerState() : ContainerState()
-            update(inner, children: g.children, context: innerContext)
-            return Segment(kind: .nested(NestedState(node: node, context: context, innerContext: innerContext, inner: inner)),
-                           count: 1, ops: inner.ops, summary: inner.summary)
-        }
-
         var chain = context.chain
         if request.live[node.id] != nil { chain = cache.chain(chain, appending: node.id, live: request.live) }
         let (own, children) = dims(node, context.dim)
@@ -395,7 +407,7 @@ final class SceneBuilder {
         let base = asLayer ? 0 : context.depth
         let clip = g.isClipGroup && !request.outlineMode ? g.children.last : nil
         let innerContext = BuildContext(chain: chain, depth: base + (clip == nil ? 0 : 1),
-                                        dim: asLayer ? (children == nil ? nil : 1) : children, included: true)
+                                        dim: asLayer ? (children == nil ? nil : 1) : children, included: included)
         let inner = prior?.innerContext == innerContext ? keep ?? ContainerState() : ContainerState()
         update(inner, children: clip == nil ? g.children : Array(g.children.dropLast()), context: innerContext)
 
@@ -448,20 +460,13 @@ final class SceneBuilder {
 
     /// Visits a node in paint order. `dim` is the isolation-mode opacity factor still to apply, or nil while
     /// on the path down to the isolated group.
-    private func visit(_ node: Node, chain: Int, depth: Int, dim: Double?, included: Bool, into drafts: inout [Draft],
-                       batch: SegmentBatch, usesChains: inout Bool) {
+    func visit(_ node: Node, chain: Int, depth: Int, dim: Double?, included: Bool, into drafts: inout [Draft],
+               batch: SegmentBatch, usesChains: inout Bool) {
         counts.visitedNodes += 1
         guard node.isVisible, !request.hidden.contains(node.id) else { return }
         let included = included || (request.only?.contains(node.id) ?? true)
-        if !included {
-            // Not drawn itself, but a descendant may be.
-            if case .group(let g) = node.content {
-                for child in g.children {
-                    visit(child, chain: chain, depth: depth, dim: dim, included: false, into: &drafts, batch: batch, usesChains: &usesChains)
-                }
-            }
-            return
-        }
+        // Ancestors supply compositing and clipping without including unselected siblings.
+        guard included || selectionAncestors.contains(node.id) else { return }
         var chain = chain
         if request.live[node.id] != nil { chain = cache.chain(chain, appending: node.id, live: request.live) }
         if chain != 0 { usesChains = true }
@@ -474,11 +479,11 @@ final class SceneBuilder {
             let factor = children == nil ? 1 : own
             let draft = LayerDraft(id: node.id, revision: node.revision, opacity: (isolate ? node.opacity : 1) * factor,
                                    blend: isolate ? node.blendMode : .normal, effects: isolate ? node.appearance.effects : [], chain: chain)
-            emit(node, chain: chain, depth: 0, own: 1, children: children == nil ? nil : 1, into: &draft.drafts, batch: batch, usesChains: &usesChains)
+            emit(node, chain: chain, depth: 0, own: 1, children: children == nil ? nil : 1, included: included, into: &draft.drafts, batch: batch, usesChains: &usesChains)
             drafts.append(.layer(draft, depth: depth))
             return
         }
-        emit(node, chain: chain, depth: depth, own: own, children: children, into: &drafts, batch: batch, usesChains: &usesChains)
+        emit(node, chain: chain, depth: depth, own: own, children: children, included: included, into: &drafts, batch: batch, usesChains: &usesChains)
     }
 
     private func needsClip(_ node: Node) -> Bool {
@@ -489,8 +494,31 @@ final class SceneBuilder {
         }
     }
 
-    private func emit(_ node: Node, chain: Int, depth: Int, own: Double, children: Double?, into drafts: inout [Draft],
-                      batch: SegmentBatch, usesChains: inout Bool) {
+    private func emit(_ node: Node, chain: Int, depth: Int, own: Double, children: Double?, included: Bool,
+                      into drafts: inout [Draft], batch: SegmentBatch, usesChains: inout Bool) {
+        // Keep path, stroke and text temporaries out of every ancestor's stack frame.
+        guard let g = node.group else {
+            emitLeaf(node, chain: chain, depth: depth, own: own, into: &drafts, batch: batch)
+            return
+        }
+        if g.isClipGroup, !request.outlineMode, let clip = g.children.last {
+            var clipChain = chain
+            if request.live[clip.id] != nil { clipChain = cache.chain(chain, appending: clip.id, live: request.live); usesChains = true }
+            let rule = clip.pathContent?.fillRule ?? .nonZero
+            drafts.append(.clipPush(geometry: batch.outlineGeometry(clip), rule: rule, chain: clipChain, depth: depth))
+            for child in g.children.dropLast() {
+                visit(child, chain: chain, depth: depth + 1, dim: children, included: included, into: &drafts, batch: batch, usesChains: &usesChains)
+            }
+            drafts.append(.clipPop)
+        } else {
+            for child in g.children {
+                visit(child, chain: chain, depth: depth, dim: children, included: included, into: &drafts, batch: batch, usesChains: &usesChains)
+            }
+        }
+    }
+
+    private func emitLeaf(_ node: Node, chain: Int, depth: Int, own: Double,
+                          into drafts: inout [Draft], batch: SegmentBatch) {
         switch node.content {
         case .path, .text:
             if request.outlineMode {
@@ -538,21 +566,7 @@ final class SceneBuilder {
             let box = CGRect(origin: .zero, size: i.size).applying(i.transform)
             drafts.append(.image(ImageItem(asset: i.asset, transform: i.transform, size: i.size, opacity: own, bounds: box),
                                  chain: chain, depth: depth))
-        case .group(let g):
-            if g.isClipGroup, !request.outlineMode, let clip = g.children.last {
-                var clipChain = chain
-                if request.live[clip.id] != nil { clipChain = cache.chain(chain, appending: clip.id, live: request.live); usesChains = true }
-                let rule = clip.pathContent?.fillRule ?? .nonZero
-                drafts.append(.clipPush(geometry: batch.outlineGeometry(clip), rule: rule, chain: clipChain, depth: depth))
-                for child in g.children.dropLast() {
-                    visit(child, chain: chain, depth: depth + 1, dim: children, included: true, into: &drafts, batch: batch, usesChains: &usesChains)
-                }
-                drafts.append(.clipPop)
-            } else {
-                for child in g.children {
-                    visit(child, chain: chain, depth: depth, dim: children, included: true, into: &drafts, batch: batch, usesChains: &usesChains)
-                }
-            }
+        case .group: break
         }
     }
 }

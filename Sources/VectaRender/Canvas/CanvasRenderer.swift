@@ -203,6 +203,7 @@ public final class CanvasRenderer {
     // MARK: Frame state
 
     private var lastArtwork: ArtworkKey?
+    private weak var scheduledCompaction: Scene?
     private var lastChrome: ChromeKey?
     private var imageProofRevision = 0
     private var refine = 0
@@ -257,9 +258,35 @@ public final class CanvasRenderer {
             slots = scene.slotTransforms(live: frame.liveTransforms)
         }
         if scene.bucket != ideal { buildInBackground(sceneRequest(frame, bucket: ideal, gpu: gpu), gpu: gpu) }
+        if scene.counts.patchedSegments > 0, scene.counts.chunks >= 256, frame.liveTransforms.isEmpty,
+           scene.bucket == ideal, scheduledCompaction !== scene {
+            scheduleCompaction(scene)
+        }
         gpu.dropUnusedCaches()
         gpu.relieveMemory(after: scene)
         return (scene, slots ?? Array(repeating: .identity, count: scene.slotCount))
+    }
+
+    /// Small draw ranges avoid stalling mouse-up. After a pause, coalesce them for subsequent pans
+    /// without holding the active cache lock, waking an idle window or adopting a stale document.
+    private func scheduleCompaction(_ scene: Scene) {
+        scheduledCompaction = scene
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self, weak scene] in
+            guard let self, let gpu = self.gpu, let scene, gpu.scene === scene,
+                  gpu.pendingBuild == nil, let cache = gpu.caches[scene.bucket]?.compactingCopy() else { return }
+            let context = gpu.context, store = gpu.store
+            gpu.buildQueue.async { [weak self] in
+                let compact = SceneBuilder.build(scene.request, context: context, store: store, cache: cache)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let gpu = self.gpu, gpu.scene === scene, gpu.pendingBuild == nil else { return }
+                    gpu.caches[scene.bucket] = cache
+                    gpu.scene = compact
+                    if self.lastArtwork?.scene == ObjectIdentifier(scene) {
+                        self.lastArtwork?.scene = ObjectIdentifier(compact)
+                    }
+                }
+            }
+        }
     }
 
     private func buildInBackground(_ request: SceneRequest, gpu: CanvasGPUState) {

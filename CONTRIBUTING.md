@@ -19,8 +19,8 @@ swift test --disable-automatic-resolution
 ```
 
 Run the full suite on a Mac with a Metal device and a window session. The hosted
-workflow builds all test targets, runs geometry, tool and file tests, and verifies
-the packages. For a focused check append `--filter VectaIOTests` to the test command.
+workflow builds all test targets, runs geometry, tool, file, save conflict and color
+transfer tests, and verifies the packages. For a focused check append `--filter VectaIOTests` to the test command.
 Run `VECTA_FULL_CORPUS=1 swift test --filter VectaGeometryTests` for boolean changes.
 For shader or color changes run `swift test --filter VectaRenderTests` and
 `swift test --filter ColorParity`. Keep the original parity fixtures for comparison.
@@ -54,7 +54,7 @@ pin and notices. With Python 3 and the Xcode tools available, run
 
 ```sh
 scripts/release.sh
-(cd build && shasum -a 256 -c Vecta-1.0.0-arm64.zip.sha256 Vecta-1.0.0-source.zip.sha256)
+(cd build && shasum -a 256 -c Vecta-1.1.0-arm64.zip.sha256 Vecta-1.1.0-source.zip.sha256)
 ```
 
 The script builds a stripped, ad hoc signed app, checks the bundle and an extracted

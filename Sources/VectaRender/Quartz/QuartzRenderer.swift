@@ -141,16 +141,48 @@ public enum QuartzRenderer {
         let dim = !insideIsolation && env.isolationPath?.contains(node.id) == false
         let outline = env.outlineColor != nil
         let opacity = (outline ? 1 : node.opacity) * (dim ? 0.25 : 1)
-        composite(in: context, opacity: opacity, blend: outline ? .normal : node.blendMode) {
-            let drawContent: (CGContext, Environment) -> Void = {
-                content(node, in: $0, env: $1, included: included, insideIsolation: insideIsolation || dim)
+        let blend: BlendMode = outline ? .normal : node.blendMode
+        let childrenIsolated = insideIsolation || dim
+        // Recurse directly for groups. Retaining the leaf paint state and effect closures for
+        // every ancestor can exhaust a background export worker's stack.
+        if let group = node.group, outline || node.appearance.effects.isEmpty {
+            let compositeGroup = opacity < 1 || blend != .normal
+            if compositeGroup {
+                context.setAlpha(opacity)
+                context.setBlendMode(blend.cgBlendMode)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
             }
-            if outline || node.appearance.effects.isEmpty {
+            for child in clippedChildren(group, in: context, env: env) {
+                draw(child, in: context, env: env, included: included, insideIsolation: childrenIsolated)
+            }
+            if compositeGroup { context.endTransparencyLayer() }
+            return
+        }
+        drawPaint(node, in: context, env: env, included: included, insideIsolation: childrenIsolated,
+                  opacity: opacity, blend: blend)
+    }
+
+    private static func drawPaint(_ node: Node, in context: CGContext, env: Environment, included: Bool,
+                                  insideIsolation: Bool, opacity: Double, blend: BlendMode) {
+        composite(in: context, opacity: opacity, blend: blend) {
+            let drawContent: (CGContext, Environment) -> Void = {
+                content(node, in: $0, env: $1, included: included, insideIsolation: insideIsolation)
+            }
+            if env.outlineColor != nil || node.appearance.effects.isEmpty {
                 drawContent(context, env)
             } else {
                 QuartzEffects.draw(node, in: context, env: env, content: drawContent)
             }
         }
+    }
+
+    private static func clippedChildren(_ group: GroupContent, in context: CGContext, env: Environment) -> ArraySlice<Node> {
+        guard group.isClipGroup, env.outlineColor == nil, let clip = group.children.last else {
+            return group.children[...]
+        }
+        context.addPath(clip.outline.applying(env.live[clip.id] ?? .identity).cgPath)
+        context.clip(using: clip.pathContent?.fillRule.cgFillRule ?? .winding)
+        return group.children.dropLast()
     }
 
     private static func content(_ node: Node, in context: CGContext, env: Environment, included: Bool,
@@ -166,14 +198,8 @@ public enum QuartzRenderer {
         case .path(let p):
             paint(p.path.cgPath, rule: p.fillRule, appearance: node.appearance, colors: env.colors, in: context)
         case .group(let g):
-            if g.isClipGroup, env.outlineColor == nil, let clip = g.children.last {
-                let outline = clip.outline.applying(env.live[clip.id] ?? .identity).cgPath
-                let rule: CGPathFillRule = clip.pathContent?.fillRule.cgFillRule ?? .winding
-                context.addPath(outline)
-                context.clip(using: rule)
-                for child in g.children.dropLast() { draw(child, in: context, env: env, included: included, insideIsolation: insideIsolation) }
-            } else {
-                for child in g.children { draw(child, in: context, env: env, included: included, insideIsolation: insideIsolation) }
+            for child in clippedChildren(g, in: context, env: env) {
+                draw(child, in: context, env: env, included: included, insideIsolation: insideIsolation)
             }
         case .text(let t):
             QuartzText.draw(t, appearance: node.appearance, asOutlines: env.outlineText, colors: env.colors, in: context)

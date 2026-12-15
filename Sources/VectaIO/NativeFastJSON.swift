@@ -63,7 +63,7 @@ enum NativeFastJSON {
                 containerManifest: fields(of: sampleManifest) == [
                     "artboards", "layers", "guides", "swatches", "settings", "colorSettings", "colorProfiles",
                 ],
-                fragmentManifest: fields(of: sampleFragment) == ["nodes"],
+                fragmentManifest: fields(of: sampleFragment) == ["nodes", "rgbProfile", "rgbProfileID"],
                 layer: fields(of: sampleLayer) == [
                     "id", "name", "isVisible", "isLocked", "color", "opacity", "children",
                 ],
@@ -151,7 +151,7 @@ enum NativeFastJSON {
 
     static func encodeFragmentManifest(_ fragment: DocumentFragment,
                                        schema: SchemaGuard = .live) throws -> Data {
-        let manifest = NativeCodec.ContainerFragmentManifest(nodes: fragment.nodes)
+        let manifest = NativeCodec.fragmentManifest(fragment)
         guard schema.fragmentManifest else {
             return try JSONEncoder().encode(manifest)
         }
@@ -159,6 +159,14 @@ enum NativeFastJSON {
         out.reserveCapacity(max(1024, fragment.nodes.count * 256))
         out.append(ascii: "{\"nodes\":")
         try appendNodeArray(fragment.nodes, to: &out, schema: schema)
+        if let profile = manifest.rgbProfile {
+            out.append(ascii: ",\"rgbProfile\":")
+            out.append(contentsOf: try JSONEncoder().encode(profile))
+        }
+        if let id = manifest.rgbProfileID {
+            out.append(ascii: ",\"rgbProfileID\":")
+            out.append(contentsOf: try JSONEncoder().encode(id))
+        }
         out.append(0x7D) // '}'
         return Data(out)
     }
@@ -171,6 +179,12 @@ enum NativeFastJSON {
     /// Decodes a `ContainerManifest` using `JSONDecoder`, parallelizing large `Layer.children` arrays
     /// across CPU cores while keeping every value decoded through `Codable`.
     static func decodeDocumentManifest(_ data: Data, threshold: Int = parallelDecodeThreshold) throws -> NativeCodec.ContainerManifest {
+        try NativeHierarchy.decode(data) {
+            try decodeShallowManifest($0, threshold: threshold)
+        } restore: { try $1.attach(to: &$0.layers) }
+    }
+
+    private static func decodeShallowManifest(_ data: Data, threshold: Int) throws -> NativeCodec.ContainerManifest {
         guard data.count >= threshold,
               let plan = extractLargeLayerChildren(from: data),
               !plan.isEmpty else {
@@ -524,7 +538,7 @@ enum NativeFastJSON {
         var lastAppearance: Appearance?
         var lastAppearanceBytes: [UInt8] = []
 
-        mutating func appendNode(_ node: Node, to out: inout [UInt8]) throws {
+        mutating func appendNode(_ node: Node, to out: inout [UInt8], depth: Int = 0) throws {
             guard schema.node else {
                 out.append(contentsOf: try fallbackEncoder.encode(node))
                 return
@@ -567,11 +581,12 @@ enum NativeFastJSON {
                     out.append(contentsOf: try fallbackEncoder.encode(node.content))
                 }
             case .group(let g):
+                guard depth < NativeHierarchy.maxGroups else { throw IOError.writeFailed(NativeHierarchy.limitMessage) }
                 if schema.groupContent {
                     out.append(ascii: "{\"group\":{\"_0\":{\"children\":[")
                     for (i, child) in g.children.enumerated() {
                         if i > 0 { out.append(0x2C) }
-                        try appendNode(child, to: &out)
+                        try appendNode(child, to: &out, depth: depth + 1)
                     }
                     out.append(ascii: "],\"isClipGroup\":")
                     out.append(ascii: g.isClipGroup ? "true}}}" : "false}}}")

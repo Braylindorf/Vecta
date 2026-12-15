@@ -14,7 +14,7 @@ let package = Package(
         .executable(name: "Vecta", targets: ["VectaApp"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/Braylindorf/PrismColor", exact: "1.0.0"),
+        .package(url: "https://github.com/Braylindorf/PrismColor", exact: "1.1.0"),
     ],
     targets: [
         // Pure path math: the anchor-based path model, flattening, stroking, booleans, fitting, hit testing.

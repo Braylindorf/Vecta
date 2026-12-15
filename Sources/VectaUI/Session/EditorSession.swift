@@ -84,6 +84,7 @@ public final class EditorSession: Identifiable, ToolContext {
     public private(set) var redoName: String?
     public private(set) var isDirty = false
     public var fileURL: URL?
+    @ObservationIgnored var fileVersion: NativeFileVersion?
     public var displayName: String
     public private(set) var activeToolID: ToolID = .selection
     public var options = ToolOptions() { didSet { requestRedraw() } }
@@ -287,8 +288,12 @@ public final class EditorSession: Identifiable, ToolContext {
     /// Marks history entry `entry` (the state a background save wrote) as the one on disk. Edits made while the
     /// write ran keep the document dirty.
     public func markSaved(url: URL?, entry: UUID) {
+        markSaved(url: url, entry: entry, version: url.flatMap { NativeFileVersion($0) })
+    }
+
+    func markSaved(url: URL?, entry: UUID, version: NativeFileVersion?) {
         savedEntryID = entry
-        if let url { fileURL = url; displayName = url.deletingPathExtension().lastPathComponent }
+        if let url { fileVersion = version; fileURL = url; displayName = url.deletingPathExtension().lastPathComponent }
         let dirty = history.current.id != entry
         if isDirty != dirty { isDirty = dirty }
     }

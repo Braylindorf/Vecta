@@ -5,6 +5,53 @@ import VectaIO
 @testable import VectaUI
 
 @MainActor @Suite struct SessionClipboardTests {
+    @Test(arguments: [false, true])
+    func copyBetweenWorkingSpacesPreservesAppearance(embedded: Bool) throws {
+        let board = ShellTestSupport.pasteboard()
+        defer { board.releaseGlobally() }
+        var (doc, rect, _) = ShellTestSupport.document()
+        doc.colorSettings.rgbProfile = embedded
+            ? ColorProfile(name: "Embedded P3", iccData: try ColorProfile.displayP3.resolved().data)
+            : .displayP3
+        rect.appearance.fill = Fill(.solid(RGBAColor(hex: 0xB27258)))
+        doc.layers[0].children = [rect]
+        let source = ShellTestSupport.session(doc)
+        source.selection.set([rect.id])
+        try #require(source.copySelection(to: board))
+        let destination = ShellTestSupport.session(Document(size: CGSize(width: 100, height: 100)))
+        let pasted = try #require(destination.paste(.inPlace, from: board).first)
+        let expected = try doc.convertedToRGBProfile(.sRGB).node(rect.id)?.appearance
+        #expect(destination.document.node(pasted)?.appearance == expected)
+        destination.undo()
+        #expect(destination.document.layers[0].children.isEmpty && !destination.canUndo)
+    }
+
+    @Test func finderPasteConvertsEachFileFromItsOwnProfile() throws {
+        let dir = try ShellTestSupport.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let board = ShellTestSupport.pasteboard()
+        defer { board.releaseGlobally() }
+        var urls = [NSURL]()
+        var expected = [Appearance]()
+        for profile in [ColorProfile(.adobeRGB), .displayP3, .sRGB] {
+            var (doc, rect, _) = ShellTestSupport.document()
+            doc.colorSettings.rgbProfile = profile
+            rect.appearance.fill = Fill(.solid(RGBAColor(hex: 0xB27258)))
+            doc.layers[0].children = [rect]
+            let file = dir.appendingPathComponent("\(urls.count).vecta")
+            try DocumentIO.write(doc, to: file, format: .vecta)
+            urls.append(file as NSURL)
+            expected.append(try doc.convertedToRGBProfile(.sRGB).layers[0].children[0].appearance)
+        }
+        board.clearContents()
+        try #require(board.writeObjects(urls))
+        let session = ShellTestSupport.session(Document(size: CGSize(width: 100, height: 100)))
+        let ids = session.paste(.inPlace, from: board)
+        #expect(ids.compactMap { session.document.node($0)?.appearance } == expected)
+        session.undo()
+        #expect(session.document.layers[0].children.isEmpty && !session.canUndo)
+    }
+
     @Test func failedClipboardWriteKeepsArtworkSelected() {
         let (doc, rect, _) = ShellTestSupport.document()
         let session = ShellTestSupport.session(doc)

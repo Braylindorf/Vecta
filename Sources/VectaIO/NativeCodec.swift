@@ -47,7 +47,7 @@
 ///   remain readable; new saves store custom profile bytes in deduplicated `ICCP` chunks referenced by ID.
 /// - Every `ImageAsset` is stored verbatim as an uncompressed `ASST` chunk (no base64, no recompression).
 /// - A PNG preview chunk (`PREV`) is rendered via `QuartzRenderer.image` for documents up to
-///   `previewNodeLimit` nodes so Quick Look can display thumbnails while very large saves stay fast.
+///   `previewNodeLimit` nodes and at most 16 nested groups so Quick Look can display thumbnails while very large saves stay fast.
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -84,7 +84,20 @@ enum NativeCodec {
     }
 
     struct ContainerFragmentManifest: Codable {
+        static let embeddedRGB: UInt64 = 1
         var nodes: [Node]
+        var rgbProfile: ColorProfile?
+        var rgbProfileID: UInt64?
+    }
+
+    // A fragment needs only the RGB source space. Ink recipes use the receiving document's press condition.
+    static func fragmentManifest(_ fragment: DocumentFragment) -> ContainerFragmentManifest {
+        var manifest = ContainerFragmentManifest(nodes: fragment.nodes, rgbProfile: fragment.rgbProfile)
+        if manifest.rgbProfile?.iccData != nil {
+            manifest.rgbProfile?.iccData = nil
+            manifest.rgbProfileID = ContainerFragmentManifest.embeddedRGB
+        }
+        return manifest
     }
 
     // MARK: - Legacy plain-JSON manifests (foundation format)
@@ -174,6 +187,8 @@ enum NativeCodec {
         let manifestJSON: Data
         do {
             manifestJSON = try NativeFastJSON.encodeDocumentManifest(manifest)
+        } catch let error as IOError {
+            throw error
         } catch {
             throw IOError.writeFailed("Could not encode document manifest: \(error.localizedDescription)")
         }
@@ -203,8 +218,8 @@ enum NativeCodec {
         }
 
         // Optional PNG preview for Quick Look.
-        let shouldRenderPreview = includePreview ?? hasAtMostNodes(document, limit: previewNodeLimit)
-        if shouldRenderPreview, let png = renderPreviewPNG(for: document) {
+        if includePreview != false, canRenderPreview(document, limit: includePreview == true ? .max : previewNodeLimit),
+           let png = renderPreviewPNG(for: document) {
             chunks.append(VectaContainer.WriteChunk(tag: .preview, payload: png, preferredCodec: .raw))
         }
 
@@ -234,6 +249,8 @@ enum NativeCodec {
         let manifestJSON: Data
         do {
             manifestJSON = try NativeFastJSON.encodeFragmentManifest(fragment)
+        } catch let error as IOError {
+            throw error
         } catch {
             throw IOError.writeFailed("Could not encode clipboard artwork: \(error.localizedDescription)")
         }
@@ -241,6 +258,10 @@ enum NativeCodec {
         var chunks: [VectaContainer.WriteChunk] = [
             VectaContainer.WriteChunk(tag: .fragment, payload: manifestJSON, preferredCodec: .lz4),
         ]
+        if let bytes = fragment.rgbProfile?.iccData {
+            chunks.append(.init(tag: .profile, identifier: ContainerFragmentManifest.embeddedRGB,
+                                payload: bytes, preferredCodec: .lz4))
+        }
         for asset in fragment.assets.values.sorted(by: { $0.id.raw < $1.id.raw }) {
             chunks.append(VectaContainer.WriteChunk(
                 tag: .asset,
@@ -310,6 +331,8 @@ enum NativeCodec {
         let manifest: ContainerManifest
         do {
             manifest = try NativeFastJSON.decodeDocumentManifest(manifestData)
+        } catch let error as IOError {
+            throw error
         } catch {
             throw IOError.unreadable("The Vecta document manifest is corrupted.")
         }
@@ -371,12 +394,25 @@ enum NativeCodec {
 
         let manifest: ContainerFragmentManifest
         do {
-            manifest = try JSONDecoder().decode(ContainerFragmentManifest.self, from: manifestData)
+            manifest = try NativeHierarchy.decode(manifestData) {
+                try JSONDecoder().decode(ContainerFragmentManifest.self, from: $0)
+            } restore: { try $1.attach(to: &$0.nodes) }
+        } catch let error as IOError {
+            throw error
         } catch {
             throw IOError.unreadable("The clipboard doesn't hold valid Vecta artwork.")
         }
 
-        return DocumentFragment(nodes: manifest.nodes, assets: assets)
+        var fragment = DocumentFragment(nodes: manifest.nodes, assets: assets)
+        fragment.rgbProfile = manifest.rgbProfile
+        if let id = manifest.rgbProfileID {
+            guard fragment.rgbProfile != nil,
+                  let entry = parsed.entries.first(where: { $0.tag == .profile && $0.identifier == id }) else {
+                throw IOError.unreadable("The clipboard is missing its embedded RGB colour profile.")
+            }
+            fragment.rgbProfile?.iccData = try parsed.readPayload(entry)
+        }
+        return fragment
     }
 
     // MARK: - Legacy plain-JSON reading
@@ -392,7 +428,11 @@ enum NativeCodec {
     private static func readLegacyJSON(_ data: Data) throws -> ImportResult {
         let manifest: LegacyManifest
         do {
-            manifest = try JSONDecoder().decode(LegacyManifest.self, from: data)
+            manifest = try NativeHierarchy.decode(data) {
+                try JSONDecoder().decode(LegacyManifest.self, from: $0)
+            } restore: { try $1.attach(to: &$0.layers) }
+        } catch let error as IOError {
+            throw error
         } catch {
             throw IOError.unreadable("It isn't a valid Vecta document.")
         }
@@ -415,7 +455,11 @@ enum NativeCodec {
     private static func readLegacyJSONFragment(_ data: Data) throws -> DocumentFragment {
         let manifest: LegacyFragmentManifest
         do {
-            manifest = try JSONDecoder().decode(LegacyFragmentManifest.self, from: data)
+            manifest = try NativeHierarchy.decode(data) {
+                try JSONDecoder().decode(LegacyFragmentManifest.self, from: $0)
+            } restore: { try $1.attach(to: &$0.nodes) }
+        } catch let error as IOError {
+            throw error
         } catch {
             throw IOError.unreadable("The clipboard doesn't hold Vecta artwork.")
         }
@@ -429,13 +473,15 @@ enum NativeCodec {
 
     // MARK: - Preview rendering
 
-    private static func hasAtMostNodes(_ document: Document, limit: Int) -> Bool {
+    // Quartz draws groups recursively on the save worker. The optional thumbnail must never risk a save.
+    private static func canRenderPreview(_ document: Document, limit: Int) -> Bool {
         var count = 0
-        func visit(_ nodes: [Node]) -> Bool {
+        func visit(_ nodes: [Node], depth: Int = 0) -> Bool {
+            guard depth <= 16 else { return false }
             for node in nodes {
                 count += 1
                 if count > limit { return false }
-                if case .group(let g) = node.content, !visit(g.children) { return false }
+                if case .group(let g) = node.content, !visit(g.children, depth: depth + 1) { return false }
             }
             return true
         }

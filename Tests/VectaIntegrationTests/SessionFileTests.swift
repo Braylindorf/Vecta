@@ -55,25 +55,31 @@ import VectaIO
         #expect(!session.isDirty, "undoing back to the saved state is clean again")
     }
 
-    @Test func savesToTheSameFileFinishInOrder() async throws {
+    @Test(arguments: [true, false])
+    func onlyTheSameSessionCanReplaceItsQueuedSave(sameSession: Bool) async throws {
         ShellTestSupport.isolateRecents()
         let dir = try ShellTestSupport.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("Shared.vecta")
         let (doc, rect, _) = ShellTestSupport.document()
         let first = ShellTestSupport.session(doc)
-        let second = ShellTestSupport.session(doc)
-        second.selection.set([rect.id])
-        second.run(.delete)
-        // The first write is slow; the second must still land last.
+        let second = sameSession ? first : ShellTestSupport.session(doc)
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
         DocumentActions.write(first, to: url, writer: { doc, url in
-            Thread.sleep(forTimeInterval: 0.08)
+            guard gate.wait(timeout: .now() + 10) == .success else { throw IOError.writeFailed("Timed out") }
             try DocumentIO.write(doc, to: url, format: .vecta)
         }, completion: nil)
-        DocumentActions.write(second, to: url, completion: nil)
+        second.selection.set([rect.id])
+        second.run(.delete)
+        var accepted: Bool?
+        DocumentActions.write(second, to: url) { accepted = $0 }
+        gate.signal()
         await DocumentActions.waitForWrites()
         let onDisk = try DocumentIO.read(from: url).document
-        #expect(onDisk.node(rect.id) == nil)
+        #expect(accepted == sameSession)
+        #expect(second.isDirty != sameSession)
+        #expect((onDisk.node(rect.id) == nil) == sameSession)
     }
 
     @Test func revertReplacesTheDocumentAsOneUndoableStep() async throws {

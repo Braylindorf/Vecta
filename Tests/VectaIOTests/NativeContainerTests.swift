@@ -269,6 +269,7 @@ enum IOTestHelpers {
 
     @Test func clipboardFragmentUsesBinaryContainerWithRawAssets() throws {
         var doc = Document(size: CGSize(width: 100, height: 100))
+        doc.colorSettings.rgbProfile = ColorProfile(name: "Embedded P3", iccData: try ColorProfile.displayP3.resolved().data)
         let pngBytes = IOTestHelpers.makeTestPNG(width: 4, height: 4)
         let imgNode = try DocumentIO.placeImage(pngBytes, at: .zero, in: &doc)
         doc.layers[0].children = [imgNode]
@@ -277,6 +278,8 @@ enum IOTestHelpers {
         #expect(VectaContainer.hasMagic(encoded))
         let parsed = try VectaContainer.parse(encoded, expectedKind: .fragment)
         #expect(parsed.entries.contains { $0.tag == .fragment })
+        let profile = try #require(parsed.entries.first { $0.tag == .profile })
+        #expect(try parsed.readPayload(profile) == doc.colorSettings.rgbProfile.iccData)
         #expect(parsed.entries.contains { $0.tag == .asset && $0.codecByte == VectaContainer.Codec.raw.rawValue })
 
         // Passing fragment data to document reader must fail cleanly.
@@ -285,8 +288,28 @@ enum IOTestHelpers {
         }
 
         let decoded = try DocumentFragment(decoding: encoded)
+        #expect(decoded.rgbProfile == doc.colorSettings.rgbProfile)
         #expect(decoded.nodes.count == 1)
         #expect(decoded.assets.values.first?.data == pngBytes)
+    }
+
+    @Test func olderFragmentsRemainUntaggedAndMissingProfilesAreRejected() throws {
+        let untagged = try DocumentFragment(nodes: []).encoded()
+        #expect(try DocumentFragment(decoding: untagged).rgbProfile == nil)
+        var fragment = DocumentFragment(nodes: [])
+        fragment.rgbProfile = ColorProfile(name: "Embedded P3", iccData: try ColorProfile.displayP3.resolved().data)
+        var fallback = NativeFastJSON.SchemaGuard.live
+        fallback.fragmentManifest = false
+        for schema in [NativeFastJSON.SchemaGuard.live, fallback] {
+            let json = try NativeFastJSON.encodeFragmentManifest(fragment, schema: schema)
+            let manifest = try JSONDecoder().decode(NativeCodec.ContainerFragmentManifest.self, from: json)
+            #expect(manifest.rgbProfile?.name == "Embedded P3" && manifest.rgbProfile?.iccData == nil)
+            #expect(manifest.rgbProfileID != nil)
+            let incomplete = try VectaContainer.encode(kind: .fragment, chunks: [
+                .init(tag: .fragment, payload: json, preferredCodec: .raw)
+            ])
+            #expect(throws: IOError.self) { _ = try DocumentFragment(decoding: incomplete) }
+        }
     }
 
     @Test func detectsCorruptionAndSurvivesHostileFuzzInput() throws {
