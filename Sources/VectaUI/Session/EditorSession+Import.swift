@@ -22,7 +22,8 @@ nonisolated public struct ImportedArtwork: Sendable {
     public var nodes: [Node]
     public var assets: [AssetID: ImageAsset]
     public var warnings: [String]
-    fileprivate var isNativeFragment = false
+    // A Finder paste can combine files from several working spaces in one undo step.
+    private var sources: [(range: Range<Int>, rgb: ColorProfile?)] = []
     public init(nodes: [Node], assets: [AssetID: ImageAsset] = [:], warnings: [String] = []) {
         self.nodes = nodes; self.assets = assets; self.warnings = warnings
     }
@@ -30,14 +31,54 @@ nonisolated public struct ImportedArtwork: Sendable {
     /// The visible artwork of a whole document (an opened SVG or PDF), grouped when there is more than one
     /// top-level object so it moves as one piece.
     public init(document: Document, name: String, warnings: [String] = []) {
-        let nodes = document.layers.filter(\.isVisible).flatMap(\.children)
+        let nodes = document.layers.filter(\.isVisible).flatMap { layer -> [Node] in
+            guard layer.opacity != 1, !layer.children.isEmpty else { return layer.children }
+            // Layer opacity is applied once to the composite, including where children overlap.
+            var group = Node.group(layer.children, name: layer.name)
+            group.opacity = layer.opacity
+            return [group]
+        }
         let grouped: [Node] = nodes.count > 1 ? [Node.group(nodes, name: name)] : nodes
         self.init(nodes: grouped, assets: document.assets, warnings: warnings)
+        sources = [(grouped.indices, document.colorSettings.rgbProfile)]
     }
 
     public init(fragment: DocumentFragment) {
         self.init(nodes: fragment.nodes, assets: fragment.assets)
-        isNativeFragment = true
+        sources = [(nodes.indices, fragment.rgbProfile)]
+    }
+
+    init(files: [ImportedArtwork]) {
+        self.init(nodes: [])
+        for file in files {
+            let offset = nodes.count
+            for (range, profile) in file.sources {
+                sources.append(((offset + range.lowerBound)..<(offset + range.upperBound), profile))
+            }
+            nodes.append(contentsOf: file.nodes)
+            assets.merge(file.assets) { a, _ in a }
+            warnings.append(contentsOf: file.warnings)
+        }
+    }
+
+    /// Interpret RGB values in their original space and refresh ink previews with the receiving press profile.
+    fileprivate func preparedNodes(for destination: ColorSettings) throws -> [Node] {
+        var result = nodes
+        for (range, profile) in sources where !range.isEmpty {
+            guard range.upperBound <= nodes.count else { throw IOError.unreadable("The artwork changed during import.") }
+            var source = destination
+            source.rgbProfile = profile ?? destination.rgbProfile
+            var fragment = Document(artboards: [], layers: [Layer(name: "", children: Array(nodes[range]))],
+                                    swatches: [], colorSettings: source)
+            if source.rgbProfile != destination.rgbProfile {
+                fragment = try fragment.convertedToRGBProfile(destination.rgbProfile)
+            } else {
+                // Retain copied previews if the receiving press profile is unavailable.
+                try? fragment.refreshColorPreviews()
+            }
+            result.replaceSubrange(range, with: fragment.layers[0].children)
+        }
+        return result
     }
 
     /// Reads a file Place or a drop can bring in: an image is embedded, SVG/PDF/AI artwork is imported.
@@ -75,15 +116,19 @@ public extension EditorSession {
     /// objects become the selection. Returns their IDs (empty when nothing could be inserted).
     @discardableResult
     func insert(_ artwork: ImportedArtwork, mode: PlacementMode, actionName: String) -> [NodeID] {
-        guard !artwork.nodes.isEmpty else { return [] }
-        var nodes = artwork.nodes
-        if artwork.isNativeFragment {
-            let fragment = Document(artboards: [], layers: [Layer(name: "", children: nodes)],
-                                    swatches: [], colorSettings: document.colorSettings)
-            // Previews are a cache: when this document's profiles do not resolve, paste with the copied ones.
-            if let refreshed = try? fragment.refreshingColorPreviews() { nodes = refreshed.layers[0].children }
+        do {
+            let nodes = try artwork.preparedNodes(for: document.colorSettings)
+            return insert(artwork, prepared: nodes, mode: mode, actionName: actionName)
+        } catch {
+            showMessage("Couldn't convert the artwork’s colors. \(error.localizedDescription)")
+            return []
         }
-        nodes = nodes.map { $0.withNewIDs() }
+    }
+
+    private func insert(_ artwork: ImportedArtwork, prepared: [Node], mode: PlacementMode,
+                        actionName: String) -> [NodeID] {
+        guard !prepared.isEmpty else { return [] }
+        var nodes = prepared.map { $0.withNewIDs() }
         if case .centered(let point) = mode {
             let bounds = nodes.reduce(CGRect.null) { $0.unionIgnoringNull($1.geometryBounds) }
             if !bounds.isNull {
@@ -141,12 +186,19 @@ public extension EditorSession {
     /// placed top-level objects (empty after showing why not); importer warnings show once, in an alert.
     @discardableResult
     func placeNow(_ url: URL, at point: CGPoint, alerts: Bool = true) async -> [NodeID] {
-        let result: Result<ImportedArtwork, any Error> = await Task.detached(priority: .userInitiated) {
-            do { return .success(try ImportedArtwork.read(from: url)) } catch { return .failure(error) }
+        let settings = document.colorSettings
+        let result: Result<(ImportedArtwork, [Node]), any Error> = await Task.detached(priority: .userInitiated) {
+            Result {
+                let artwork = try ImportedArtwork.read(from: url)
+                return (artwork, try artwork.preparedNodes(for: settings))
+            }
         }.value
         switch result {
-        case .success(let artwork):
-            let ids = insert(artwork, mode: .centered(point), actionName: "Place")
+        case .success(let (artwork, prepared)):
+            // If the user changed profiles while reading, convert again from the original values.
+            let ids = settings == document.colorSettings
+                ? insert(artwork, prepared: prepared, mode: .centered(point), actionName: "Place")
+                : insert(artwork, mode: .centered(point), actionName: "Place")
             if !ids.isEmpty {
                 showMessage("Placed “\(url.lastPathComponent)”")
                 if alerts, !artwork.warnings.isEmpty {

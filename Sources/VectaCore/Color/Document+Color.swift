@@ -96,21 +96,35 @@ private struct ColorMapper {
         return changed ? out : nil
     }
 
+    // Keep appearance and text values out of the recursive frame. Native reads refresh previews
+    // on worker threads, where retaining those values for every ancestor exhausts the stack.
     func node(_ n: Node) -> Node? {
+        var result = mapOwnColors(n)
+        guard var group = n.group else { return result }
+        var changed = false
+        for i in group.children.indices {
+            if let child = node(group.children[i]) {
+                group.children[i] = child
+                changed = true
+            }
+        }
+        if changed {
+            var copy = result ?? n
+            copy.group = group
+            result = copy
+        }
+        return result
+    }
+
+    private func mapOwnColors(_ n: Node) -> Node? {
         let newAppearance = appearance(n.appearance)
         var newContent: NodeContent?
-        switch n.content {
-        case .group(var g):
-            var changed = false
-            for i in g.children.indices { if let c = node(g.children[i]) { g.children[i] = c; changed = true } }
-            if changed { newContent = .group(g) }
-        case .text(var t):
+        if var t = n.text {
             var changed = false
             for i in t.runs.indices {
                 if let fill = t.runs[i].style.fill, let p = paint(fill) { t.runs[i].style.fill = p; changed = true }
             }
             if changed { newContent = .text(t) }
-        case .path, .image: break
         }
         guard newAppearance != nil || newContent != nil else { return nil }
         var copy = n

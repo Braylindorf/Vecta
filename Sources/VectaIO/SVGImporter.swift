@@ -306,12 +306,19 @@ enum SVGImporter {
             }
 
             let boardName = documentName.isEmpty ? "Artboard 1" : documentName
-            let doc = Document(
+            // SVG paint attributes are sRGB even when Vecta metadata names another working
+            // space. Convert RGB paints into that space and refresh ink previews from their recipes.
+            var inputSettings = colorSettings
+            inputSettings.rgbProfile = .sRGB
+            var doc = Document(
                 artboards: [Artboard(name: boardName, frame: artboardFrame)],
                 layers: layers,
                 assets: assets,
-                colorSettings: colorSettings
+                colorSettings: inputSettings
             )
+            if colorSettings.rgbProfile != .sRGB {
+                doc = try doc.convertedToRGBProfile(colorSettings.rgbProfile)
+            }
             return ImportResult(document: doc, warnings: warnings)
         }
 

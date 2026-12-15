@@ -81,8 +81,12 @@ final class Segment {
     /// The flattened shapes the segment's chunks were made from. Holding them keeps them in the geometry
     /// cache (it only evicts shapes nothing else holds), so rebuilding the segment never re-flattens them.
     let shapes: [FlatShape]
+    /// At most one original segment is pinned. A later patch always starts from that same base.
+    let patch: (base: Segment, revisions: [Int: UInt64])?
 
-    init(kind: Kind, count: Int, ops: [SceneOp], summary: OpsSummary, chunks: [ChunkKey: PathChunk] = [:], shapes: [FlatShape] = []) {
+    init(kind: Kind, count: Int, ops: [SceneOp], summary: OpsSummary, chunks: [ChunkKey: PathChunk] = [:], shapes: [FlatShape] = [],
+         patch: (base: Segment, revisions: [Int: UInt64])? = nil) {
+        self.patch = patch
         self.kind = kind; self.count = count; self.ops = ops; self.summary = summary; self.chunks = chunks; self.shapes = shapes
     }
 
@@ -129,6 +133,30 @@ final class SceneCache: @unchecked Sendable {
     /// Document layers by ID.
     var layers: [NodeID: ContainerState] = [:]
     private var revisions: UInt64 = 0
+    var compactPatches = false
+
+    /// Snapshot flat containers for a worker. Immutable buffers are shared, mutable container state
+    /// never is. A busy cache or a mutable nested container can wait for a regular scene rebuild.
+    func compactingCopy() -> SceneCache? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        guard hidden.isEmpty, live.isEmpty else { return nil }
+        let copy = SceneCache()
+        copy.options = options
+        copy.revisions = revisions
+        copy.compactPatches = true
+        for (id, state) in layers {
+            guard state.segments.allSatisfy({ $0.nested == nil }) else { return nil }
+            let layer = ContainerState()
+            layer.children = state.children
+            layer.segments = state.segments
+            layer.ops = state.ops
+            layer.summary = state.summary
+            layer.revision = state.revision
+            copy.layers[id] = layer
+        }
+        return copy
+    }
 
     func nextRevision() -> UInt64 { revisions &+= 1; return revisions }
 

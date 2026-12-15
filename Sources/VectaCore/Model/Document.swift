@@ -300,7 +300,7 @@ public extension Document {
     }
 
     /// Inserts nodes, keeping their order (the last one ends up frontmost). Returns false when the insertion
-    /// point no longer exists.
+    /// point no longer exists. Inserting artwork into a clip group never displaces its mask.
     @discardableResult
     mutating func insert(_ nodes: [Node], at point: InsertionPoint) -> Bool {
         guard !nodes.isEmpty else { return true }
@@ -312,13 +312,14 @@ public extension Document {
             guard let l = layerIndex(id) else { return false }
             layers[l].children.insert(contentsOf: nodes, at: clamp(index, 0, layers[l].children.count))
         case .group(let id, let index):
-            guard node(id)?.isGroup == true else { return false }
-            updateNode(id) { $0.withChildren { $0.insert(contentsOf: nodes, at: clamp(index, 0, $0.count)) } }
+            guard let group = node(id)?.group else { return false }
+            let front = group.isClipGroup ? max(0, group.children.count - 1) : group.children.count
+            updateNode(id) { $0.withChildren { $0.insert(contentsOf: nodes, at: clamp(index, 0, front)) } }
         case .above(let id), .below(let id):
             guard let location = location(of: id), let last = location.indices.last else { return false }
             let index: Int = if case .above = point { last + 1 } else { last }
             if let parent = location.parent.flatMap(node(at:)) {
-                updateNode(parent.id) { $0.withChildren { $0.insert(contentsOf: nodes, at: clamp(index, 0, $0.count)) } }
+                return insert(nodes, at: .group(parent.id, index: index))
             } else {
                 layers[location.layer].children.insert(contentsOf: nodes, at: clamp(index, 0, layers[location.layer].children.count))
             }

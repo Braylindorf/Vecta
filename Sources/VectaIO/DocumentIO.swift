@@ -171,6 +171,8 @@ public enum DocumentIO {
 public struct DocumentFragment: Sendable {
     public var nodes: [Node]
     public var assets: [AssetID: ImageAsset]
+    /// RGB working space of the copied values. Untagged fragments retain their component values.
+    public var rgbProfile: ColorProfile?
     public init(nodes: [Node], assets: [AssetID: ImageAsset] = [:]) { self.nodes = nodes; self.assets = assets }
 
     /// The pasteboard type for Vecta's private fragment format.
@@ -184,6 +186,7 @@ public struct DocumentFragment: Sendable {
             node.forEachDescendant { n in if let image = n.image, let asset = document.assets[image.asset] { assets[asset.id] = asset } }
         }
         self.init(nodes: nodes, assets: assets)
+        rgbProfile = document.colorSettings.rgbProfile
     }
 
     public func encoded() throws -> Data { try CodecDispatch.encodeFragment(self) }

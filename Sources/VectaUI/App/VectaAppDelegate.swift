@@ -57,7 +57,7 @@ public final class VectaAppDelegate: NSObject, NSApplicationDelegate {
 
     private var waitingForWrites = false
 
-    /// Quitting waits for saves in flight, then asks about unsaved documents.
+    /// Quitting waits for saves and exports in flight, then asks about unsaved documents.
     func terminationDecision(sessions: @escaping () -> [EditorSession],
                              review: @escaping ([EditorSession], @escaping (Bool) -> Void) -> NSApplication.TerminateReply,
                              reply: @escaping (Bool) -> Void) -> NSApplication.TerminateReply {
@@ -68,9 +68,11 @@ public final class VectaAppDelegate: NSObject, NSApplicationDelegate {
         }
         if DocumentActions.hasPendingWrites {
             waitingForWrites = true
+            let pending = DocumentActions.finishWritesForQuit()
             Task {
-                await DocumentActions.waitForWrites()
+                let succeeded = await pending.value
                 waitingForWrites = false
+                guard succeeded else { reply(false); return }
                 let decision = terminationDecision(sessions: sessions, review: review, reply: reply)
                 if decision != .terminateLater { reply(decision == .terminateNow) }
             }
@@ -80,7 +82,8 @@ public final class VectaAppDelegate: NSObject, NSApplicationDelegate {
         guard !dirty.isEmpty else { return .terminateNow }
         let finish: (Bool) -> Void = { allow in
             guard allow, DocumentActions.hasPendingWrites else { reply(allow); return }
-            Task { await DocumentActions.waitForWrites(); reply(true) }
+            let pending = DocumentActions.finishWritesForQuit()
+            Task { reply(await pending.value) }
         }
         let decision = review(dirty, finish)
         if decision == .terminateNow, DocumentActions.hasPendingWrites {

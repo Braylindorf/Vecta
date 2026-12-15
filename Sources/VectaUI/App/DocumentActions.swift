@@ -2,7 +2,7 @@
 //
 // Reads and writes run off the main thread on value copies of the document so typing stays responsive. Saves are
 // ordered: two writes that address the same file (two windows, or Save then Save As) finish in the order they
-// were started, so the last one asked for is the one on disk.
+// were started. Only the same session can follow its own queued replacement without a new confirmation.
 import AppKit
 import UniformTypeIdentifiers
 import VectaCore
@@ -121,21 +121,45 @@ public enum DocumentActions {
     /// (`alerts: false` leaves the error to the caller's log, for scripted runs).
     @discardableResult
     static func openNow(_ url: URL, app: AppModel = .shared, alerts: Bool = true) async -> EditorSession? {
-        let result: Result<ImportResult, any Error> = await Task.detached(priority: .userInitiated) {
-            do { return .success(try readForOpening(url)) } catch { return .failure(error) }
-        }.value
-        switch result {
-        case .success(let imported):
-            let isNative = DocumentFormat(url: url) == .vecta
-            let session = app.open(imported.document, name: url.deletingPathExtension().lastPathComponent,
-                                   fileURL: isNative ? url : nil)
+        guard DocumentFormat(url: url) == .vecta else {
+            return await readAndOpen(url, app: app, alerts: alerts)
+        }
+        let key = url.standardizedFileURL
+        if let pending = app.openingFiles[key] { return await pending.value }
+        let task = Task { await readAndOpen(url, app: app, alerts: alerts) }
+        app.openingFiles[key] = task
+        defer { app.openingFiles[key] = nil }
+        return await task.value
+    }
+
+    private static func readAndOpen(_ url: URL, app: AppModel, alerts: Bool) async -> EditorSession? {
+        do {
+            let (imported, target, version) = try await Task.detached(priority: .userInitiated) {
+                () throws -> (ImportResult, URL?, NativeFileVersion?) in
+                guard DocumentFormat(url: url) == .vecta else { return (try readForOpening(url), nil, nil) }
+                // Preserve the path chosen in Open, including aliases for its parent folder.
+                // Resolve a final symlink so atomic Save replaces the target and keeps the link.
+                let link = try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true
+                let target = link ? url.resolvingSymlinksInPath() : url
+                let (imported, version) = try NativeFileVersion.read(target)
+                return (imported, target, version)
+            }.value
+            // Check again after suspension. Two different paths can name the same file.
+            if let target, let version, let existing = app.sessions.first(where: {
+                $0.fileURL?.standardizedFileURL == target.standardizedFileURL || version.sharesDestination(with: $0.fileVersion)
+            }) {
+                SessionWindows.shared.window(for: existing)?.makeKeyAndOrderFront(nil)
+                return existing
+            }
+            let session = app.open(imported.document, name: url.deletingPathExtension().lastPathComponent, fileURL: target)
+            session.fileVersion = version
             session.shell.pendingImportWarnings = imported.warnings
             session.shell.pendingWarningsName = url.lastPathComponent
             RecentDocuments.shared.add(url)
             app.closeStartWindow?()
             session.showMessage("Opened “\(url.lastPathComponent)”")
             return session
-        case .failure(let error):
+        } catch {
             RecentDocuments.shared.removeIfMissing(url)
             if alerts { ShellAlerts.show(error, title: "Couldn't open “\(url.lastPathComponent)”", in: NSApp.keyWindow) }
             return nil
@@ -156,26 +180,6 @@ public enum DocumentActions {
 
     // MARK: Save
 
-    /// Atomic replacement addresses a directory entry, including when the file is new: two URLs that name the
-    /// same entry (case-insensitive volumes, symlinked folders) are the same destination.
-    private struct SaveDestination: Hashable, Sendable {
-        let device: dev_t
-        let directory: ino_t
-        let name: String
-
-        nonisolated init?(_ url: URL) {
-            let parent = url.deletingLastPathComponent()
-            var metadata = stat()
-            guard stat(parent.path, &metadata) == 0,
-                  let sensitive = try? parent.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
-                    .volumeSupportsCaseSensitiveNames else { return nil }
-            device = metadata.st_dev
-            directory = metadata.st_ino
-            let filename = url.lastPathComponent
-            name = sensitive ? filename : filename.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
-        }
-    }
-
     private struct PendingSave {
         let id: UUID
         let url: URL
@@ -185,18 +189,33 @@ public enum DocumentActions {
     private static var writes: [UUID: PendingSave] = [:]
     private static var sessionWrites: [UUID: PendingSave] = [:]
 
-    static var hasPendingWrites: Bool { !writes.isEmpty }
+    private static var exports: [UUID: Task<Result<[URL], any Error>, Never>] = [:]
+    private static var writeFailures = 0
 
-    /// Waits for every save started so far (quitting, tests).
+    static var hasPendingWrites: Bool { !writes.isEmpty || !exports.isEmpty }
+
+    /// Waits for all pending saves and exports, including any submitted while waiting.
     public static func waitForWrites() async {
-        while let pending = writes.values.first { await pending.task.value }
+        while hasPendingWrites {
+            if let pending = writes.values.first { await pending.task.value }
+            if let export = exports.values.first { _ = await export.value }
+        }
+    }
+
+    /// Leave the window open after a failed save or export so its error can be read and retried.
+    static func finishWritesForQuit() -> Task<Bool, Never> {
+        let before = writeFailures
+        return Task {
+            await waitForWrites()
+            return before == writeFailures
+        }
     }
 
     /// Saves to the session's file, asking for a location first when it has none. Returns false if cancelled.
     @discardableResult
     public static func save(_ session: EditorSession, saveAs: Bool = false) -> Bool {
-        if !saveAs, let url = session.fileURL {
-            write(session, to: url, completion: nil)
+        if !saveAs, let url = sessionWrites[session.id]?.url ?? session.fileURL {
+            write(session, to: url, protectChanges: true, completion: nil)
             return true
         }
         let panel = savePanel(for: session)
@@ -208,9 +227,9 @@ public enum DocumentActions {
     /// File ▸ Save from a window: a sheet asks for a location when the document has no file yet.
     public static func save(_ session: EditorSession, completion: ((Bool) -> Void)?) {
         if let pending = sessionWrites[session.id] {
-            write(session, to: pending.url, completion: completion)
+            write(session, to: pending.url, protectChanges: true, completion: completion)
         } else if let url = session.fileURL {
-            write(session, to: url, completion: completion)
+            write(session, to: url, protectChanges: true, completion: completion)
         } else {
             saveAs(session, completion: completion)
         }
@@ -239,8 +258,10 @@ public enum DocumentActions {
 
     /// Writes the committed document in the background, then marks the state it wrote as saved.
     static func write(_ session: EditorSession, to url: URL,
-                      writer: @escaping @Sendable (Document, URL) throws -> Void = { try DocumentIO.write($0, to: $1, format: .vecta) },
+                      protectChanges: Bool = false, writer: (@Sendable (Document, URL) throws -> Void)? = nil,
                       completion: ((Bool) -> Void)?) {
+        // The panel approved this entry now. A missing file is permission to create only.
+        let approved = protectChanges ? nil : NativeFileVersion(snapshotOf: url)
         session.endPendingToolEdits()
         session.activeTextEditor?.commitEditing()
         let doc = session.committedDocument, entry = session.history.current.id
@@ -249,32 +270,53 @@ public enum DocumentActions {
         let id = UUID()
         let destination = Task.detached(priority: .userInitiated) { SaveDestination(url) }
         let predecessors = Array(writes.values)
-        let previousForSession = sessionWrites[session.id]?.id
+        let previousForSession = sessionWrites[session.id]
         let task = Task {
             let key = await destination.value
             for prior in predecessors {
                 let priorKey = await prior.destination.value
                 // When a volume can't identify an entry, keep submission order to be safe.
-                if prior.id == previousForSession || key == nil || priorKey == nil || key == priorKey {
+                if prior.id == previousForSession?.id || key == nil || priorKey == nil || key == priorKey {
                     await prior.task.value
                 }
             }
-            let result: Result<Void, any Error> = await Task.detached(priority: .userInitiated) {
-                do { try writer(doc, url); return .success(()) } catch { return .failure(error) }
+            // The preceding save may have installed a newer version for this same session.
+            let followsSave = previousForSession?.url == url && session.fileURL == url
+            let sessionVersion = session.fileURL == url ? session.fileVersion : nil
+            let expected = (protectChanges || followsSave) ? sessionVersion : approved
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    if protectChanges && expected == nil { throw NativeFileVersion.Conflict() }
+                    return try NativeFileVersion.write(doc, to: url, replacing: expected, writer: writer)
+                }
             }.value
             writes[id] = nil
             if sessionWrites[session.id]?.id == id { sessionWrites[session.id] = nil }
             session.shell.isSaving = sessionWrites[session.id] != nil
             switch result {
-            case .success:
-                session.markSaved(url: url, entry: entry)
+            case .success(let version):
+                session.markSaved(url: url, entry: entry, version: version)
                 RecentDocuments.shared.add(url)
                 session.showMessage("Saved “\(url.lastPathComponent)”")
                 completion?(true)
             case .failure(let error):
+                writeFailures &+= 1
                 session.showMessage("Couldn't save “\(url.lastPathComponent)”")
-                ShellAlerts.show(error, title: "Couldn't save “\(url.lastPathComponent)”", in: SessionWindows.shared.window(for: session))
-                completion?(false)
+                guard let window = SessionWindows.shared.window(for: session) else { completion?(false); return }
+                if error is NativeFileVersion.Conflict, window.attachedSheet == nil {
+                    let alert = NSAlert()
+                    alert.messageText = "Keep both versions of “\(url.lastPathComponent)”?"
+                    alert.informativeText = error.localizedDescription
+                    alert.addButton(withTitle: "Save As…")
+                    alert.addButton(withTitle: "Cancel")
+                    alert.beginSheetModal(for: window) { response in
+                        if response == .alertFirstButtonReturn { saveAs(session, completion: completion) }
+                        else { completion?(false) }
+                    }
+                } else {
+                    ShellAlerts.show(error, title: "Couldn't save “\(url.lastPathComponent)”", in: window)
+                    completion?(false)
+                }
             }
         }
         let pending = PendingSave(id: id, url: url, destination: destination, task: task)
@@ -309,18 +351,18 @@ public enum DocumentActions {
 
     /// Reads `url` and makes it the session's document without asking.
     static func revertNow(_ session: EditorSession, from url: URL) async {
-        let result: Result<ImportResult, any Error> = await Task.detached(priority: .userInitiated) {
-            do { return .success(try DocumentIO.read(from: url)) } catch { return .failure(error) }
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try NativeFileVersion.read(url) }
         }.value
         switch result {
-        case .success(let imported):
+        case .success(let (imported, version)):
             session.activeTextEditor?.commitEditing()
             session.perform("Revert") { doc, sel in
                 doc = imported.document
                 sel.clear()
                 return true
             }
-            session.markSaved(url: url)
+            session.markSaved(url: url, entry: session.history.current.id, version: version)
             session.showMessage("Reverted to “\(url.lastPathComponent)”")
         case .failure(let error):
             ShellAlerts.show(error, title: "Couldn't revert “\(url.lastPathComponent)”", in: SessionWindows.shared.window(for: session))
@@ -342,7 +384,7 @@ public enum DocumentActions {
         let doc = session.committedDocument
         let run: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
-            Task { await exportNow(session, document: doc, format: format, options: options, to: url) }
+            beginExport(session, document: doc, format: format, options: options, to: url)
         }
         if let w = SessionWindows.shared.window(for: session) { panel.beginSheetModal(for: w, completionHandler: run) } else { run(panel.runModal()) }
     }
@@ -354,22 +396,40 @@ public enum DocumentActions {
                           to url: URL, alerts: Bool = true,
                           encoder: @escaping Encoder = { try DocumentIO.data(for: $0, format: $1, options: $2) })
         async -> Result<[URL], any Error> {
+        await beginExport(session, document: document, format: format, options: options,
+                          to: url, alerts: alerts, encoder: encoder).value
+    }
+
+    /// Register synchronously in the save panel callback, before Quit can inspect pending work.
+    @discardableResult
+    static func beginExport(_ session: EditorSession, document: Document? = nil, format: DocumentFormat,
+                            options: ExportOptions, to url: URL, alerts: Bool = true,
+                            encoder: @escaping Encoder = { try DocumentIO.data(for: $0, format: $1, options: $2) })
+        -> Task<Result<[URL], any Error>, Never> {
+        let approved = NativeFileVersion(snapshotOf: url)
         let doc = document ?? session.committedDocument
+        let id = UUID()
         session.showMessage("Exporting “\(url.lastPathComponent)”…")
-        let result: Result<[URL], any Error> = await Task.detached(priority: .userInitiated) {
-            do { return .success(try writeExport(doc, format: format, options: options, to: url, encoder: encoder)) }
-            catch { return .failure(error) }
-        }.value
-        switch result {
-        case .success(let urls):
-            session.showMessage(urls.count == 1 ? "Exported “\(url.lastPathComponent)”" : "Exported \(urls.count) files")
-        case .failure(let error):
-            session.showMessage("Couldn't export “\(url.lastPathComponent)”")
-            if alerts {
-                ShellAlerts.show(error, title: "Couldn't export “\(url.lastPathComponent)”", in: SessionWindows.shared.window(for: session))
+        let task = Task {
+            defer { exports[id] = nil }
+            let result: Result<[URL], any Error> = await Task.detached(priority: .userInitiated) {
+                do { return .success(try writeExport(doc, format: format, options: options, to: url, approved: approved, encoder: encoder)) }
+                catch { return .failure(error) }
+            }.value
+            switch result {
+            case .success(let urls):
+                session.showMessage(urls.count == 1 ? "Exported “\(url.lastPathComponent)”" : "Exported \(urls.count) files")
+            case .failure(let error):
+                writeFailures &+= 1
+                session.showMessage("Couldn't export “\(url.lastPathComponent)”")
+                if alerts {
+                    ShellAlerts.show(error, title: "Couldn't export “\(url.lastPathComponent)”", in: SessionWindows.shared.window(for: session))
+                }
             }
+            return result
         }
-        return result
+        exports[id] = task
+        return task
     }
 
     /// Turns a document into export files (`DocumentIO.data`; tests substitute their own).
@@ -379,12 +439,22 @@ public enum DocumentActions {
     /// Each file is written atomically.
     nonisolated static func writeExport(_ document: Document, format: DocumentFormat, options: ExportOptions, to url: URL,
                                         encoder: Encoder = { try DocumentIO.data(for: $0, format: $1, options: $2) }) throws -> [URL] {
+        try writeExport(document, format: format, options: options, to: url,
+                        approved: NativeFileVersion(snapshotOf: url), encoder: encoder)
+    }
+
+    private nonisolated static func writeExport(_ document: Document, format: DocumentFormat, options: ExportOptions,
+                                                to url: URL, approved: NativeFileVersion?, encoder: Encoder) throws -> [URL] {
         let parts = try encoder(document, format, options)
         guard !parts.isEmpty else { throw IOError.writeFailed("There was nothing to export.") }
         let targets = numberedURLs(for: url, count: parts.count)
         do {
             if parts.count == 1 {
-                try parts[0].write(to: url, options: .atomic)
+                do {
+                    _ = try NativeFileVersion.install(parts[0], at: url, replacing: approved)
+                } catch is NativeFileVersion.Conflict {
+                    throw IOError.writeFailed("The destination changed during export. Choose another name or confirm the new file.")
+                }
             } else {
                 try writeNumberedExport(parts, to: targets)
             }
@@ -408,13 +478,10 @@ public enum DocumentActions {
             if errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
         for (data, target) in zip(parts, targets) {
-            let temporary = target.deletingLastPathComponent().appendingPathComponent(".vecta-\(UUID().uuidString)")
-            try data.write(to: temporary, options: .withoutOverwriting)
-            if renamex_np(temporary.path, target.path, UInt32(RENAME_EXCL)) != 0 {
-                let code = errno
-                try? FileManager.default.removeItem(at: temporary)
-                if code == EEXIST { throw conflict(target) }
-                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            do {
+                _ = try NativeFileVersion.install(data, at: target, replacing: nil)
+            } catch is NativeFileVersion.Conflict {
+                throw conflict(target)
             }
         }
     }

@@ -7,8 +7,8 @@
     <key>CFBundleIdentifier</key><string>com.bsuite.vecta</string>
     <key>CFBundleExecutable</key><string>Vecta</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0.0</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>1.1.0</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Braylin</string>
     <key>CFBundleIconName</key><string>Vecta</string>
     <key>CFBundleIconFile</key><string>Vecta</string>

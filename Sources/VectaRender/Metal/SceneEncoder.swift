@@ -259,7 +259,7 @@ final class SceneEncoder {
             var u = uniforms(CGAffineTransform(translationX: chunk.origin.x, y: chunk.origin.y).concatenating(slotDevice[slot]))
             encoder.setVertexBuffer(chunk.buffer, offset: 0, index: 0)
             encoder.setVertexBytes(&u, length: MemoryLayout<DrawUniforms>.stride, index: 1)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: chunk.pointCount * 3)
+            encoder.drawPrimitives(type: .triangle, vertexStart: chunk.firstPoint * 3, vertexCount: chunk.pointCount * 3)
             output.stats.drawCalls += 1
             output.stats.triangles += chunk.triangles
         }

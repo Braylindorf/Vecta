@@ -127,9 +127,7 @@ public extension EditorSession {
         let fileURLs = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         let files = fileURLs.compactMap { try? ImportedArtwork.read(from: $0) }.filter { !$0.nodes.isEmpty }
         if !files.isEmpty {
-            var assets: [AssetID: ImageAsset] = [:]
-            for file in files { assets.merge(file.assets) { a, _ in a } }
-            return .artwork(ImportedArtwork(nodes: files.flatMap(\.nodes), assets: assets, warnings: files.flatMap(\.warnings)))
+            return .artwork(ImportedArtwork(files: files))
         }
         if let string = pasteboard.string(forType: .string), !string.isEmpty { return .text(string) }
         return nil

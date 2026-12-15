@@ -11,6 +11,15 @@ import VectaCore
 /// winding counts stay separate and their paint order does not matter.
 final class PathChunk: @unchecked Sendable {
     let buffer: any MTLBuffer
+    /// Per-paint boundaries in a full chunk. Views into the same buffer need no index of their own.
+    struct Member {
+        let id: NodeID
+        let pointEnd: Int32
+        let triangles: Int32
+        let primary: Bool
+    }
+    let members: [Member]
+    let firstPoint: Int
     let pointCount: Int
     let coverOffset: Int
     let itemCount: Int
@@ -31,7 +40,10 @@ final class PathChunk: @unchecked Sendable {
     var proofPaint: (any MTLBuffer)?
 
     init(buffer: any MTLBuffer, pointCount: Int, coverOffset: Int, itemCount: Int, origin: CGPoint, bounds: CGRect,
-         rule: FillRule, programmable: Bool, triangles: Int, nodeCount: Int, leases: [RampLease]) {
+         rule: FillRule, programmable: Bool, triangles: Int, nodeCount: Int, leases: [RampLease],
+         members: [Member] = [], firstPoint: Int = 0) {
+        self.members = members
+        self.firstPoint = firstPoint
         rampFailure = leases.lazy.compactMap { lease -> Error? in
             if case .failure(let error) = lease.ordinary { return error }
             return nil
@@ -124,6 +136,8 @@ struct SceneCounts: Sendable {
     /// Segments in the scene, and how many this build made rather than reused.
     var segments = 0
     var rebuiltSegments = 0
+    /// Segments that kept their buffers and replaced just a sparse set of siblings.
+    var patchedSegments = 0
     /// Nodes this build walked to make drafts (unchanged segments are not walked).
     var visitedNodes = 0
     var buildMilliseconds = 0.0

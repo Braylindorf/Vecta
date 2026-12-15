@@ -78,7 +78,7 @@ def main():
     pins = json.loads((ROOT / "Package.resolved").read_bytes())["pins"]
     if len(pins) != 1 or pins[0]["location"] != "https://github.com/Braylindorf/PrismColor":
         raise SystemExit("Review the release dependencies.")
-    if pins[0]["state"] != {"version": "1.0.0", "revision": "a7c954cfa66f91972356b49979e6a1c6bef2ce46"}:
+    if pins[0]["state"] != {"version": "1.1.0", "revision": "f3e5cb152e4103956feb1526b940863bc6c5b71f"}:
         raise SystemExit("Review the PrismColor revision and update its attribution before packaging.")
     if f'exact: "{pins[0]["state"]["version"]}"' not in (ROOT / "Package.swift").read_text():
         raise SystemExit("Manifest and lockfile disagree about PrismColor.")

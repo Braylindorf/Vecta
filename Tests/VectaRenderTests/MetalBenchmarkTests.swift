@@ -138,7 +138,8 @@ struct MetalBenchmarkTests {
 
         // Drag a selection of 500 objects with a live transform.
         frame.viewport = fit
-        let selection = Array(doc.layers[0].children.prefix(count).enumerated().filter { $0.offset % (count / 500) == 0 }.map(\.element.id))
+        let indices = Array(stride(from: 0, to: count, by: count / 500))
+        let selection = indices.map { doc.layers[0].children[$0].id }
         var drag = Summary()
         for i in 0..<60 {
             let t = CGAffineTransform(translationX: Double(i) * 2, y: Double(i))
@@ -148,13 +149,14 @@ struct MetalBenchmarkTests {
             drag.draws = s.drawCalls; drag.triangles = s.triangles; drag.visible = s.visibleNodes
         }
         log("[\(count / 1000)k] " + drag.line("drag 500 objects (live transform)"))
-        // Dropping the live transforms rebuilds the 500 objects' segments (on mouse-up the drag is baked in
-        // the same frame, so this is the cost of ending a drag).
+        // Escape can reinstate the original buffers. Measure a committed drag separately below.
         frame.liveTransforms = [:]
         t0 = CFAbsoluteTimeGetCurrent()
         _ = try renderer.renderOffscreen(frame, readBack: false)
-        log(String(format: "[%dk] drag end (500 scattered objects leave their live transform) %.1f ms", count / 1000,
-                   (CFAbsoluteTimeGetCurrent() - t0) * 1000))
+        let cancelled = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        let cancellation = try #require(renderer.sceneCounts)
+        log(String(format: "[%dk] cancel drag of 500 scattered objects %.1f ms, %.1f ms scene update, %d nodes visited",
+                   count / 1000, cancelled, cancellation.buildMilliseconds, cancellation.visitedNodes))
         memory(count, "drag", renderer, baseline: baseline)
 
         // Edit one object's colour: rebuild from cached geometry, reusing unchanged chunks.
@@ -240,6 +242,27 @@ struct MetalBenchmarkTests {
                      count / 1000, Self.footprintMB() - baseline, Double(renderer.gpuBytes) / 1_048_576,
                      Double(renderer.cpuGeometryBytes) / 1_048_576))
         #expect(idle.draws == 0)
+
+        // With fit-zoom geometry warm, measure the first frame containing the baked positions.
+        // Compute document edits before the timer so this tracks the renderer through GPU completion.
+        frame.document = doc
+        _ = try renderer.renderOffscreen(frame, readBack: false)
+        let move = CGAffineTransform(translationX: 118, y: 59)
+        var moved = doc
+        var movedLayer = moved.layers[0]
+        for i in indices { movedLayer.children[i].apply(move) }
+        moved.layers[0] = movedLayer
+        frame.liveTransforms = Dictionary(uniqueKeysWithValues: selection.map { ($0, move) })
+        _ = try renderer.renderOffscreen(frame, readBack: false)
+        frame.document = moved
+        frame.liveTransforms = [:]
+        t0 = CFAbsoluteTimeGetCurrent()
+        let drop = try renderer.renderOffscreen(frame, readBack: false)
+        let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        let visits = try #require(renderer.sceneCounts?.visitedNodes)
+        log(String(format: "[%dk] commit drag of 500 scattered objects %.1f ms, %d nodes visited, %d draws",
+                   count / 1000, elapsed, visits, drop.stats.drawCalls))
+        if count == 100_000 { #expect(visits == selection.count) }
     }
 
     @Test func tenThousandPaths() async throws { try await run(count: 10_000) }

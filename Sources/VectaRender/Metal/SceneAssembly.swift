@@ -432,6 +432,8 @@ final class SegmentBatch {
         let points = buffer.contents().bindMemory(to: PathPoint.self, capacity: pointCount)
         let covers = buffer.contents().advanced(by: coverOffset).bindMemory(to: CoverItem.self, capacity: members.count)
         var leases: [RampLease] = []
+        var boundaries: [PathChunk.Member] = []
+        boundaries.reserveCapacity(members.count)
         var next = 0
         for (m, (shape, draft)) in members.enumerated() {
             let dx = shape.origin.x - origin.x, dy = shape.origin.y - origin.y
@@ -469,10 +471,12 @@ final class SegmentBatch {
                 item.params.z = Float(lease.row)
             }
             covers[m] = item
+            boundaries.append(.init(id: requests[draft.geometry].key.id, pointEnd: Int32(next),
+                                    triangles: Int32(shape.fanTriangles), primary: draft.primary))
         }
         let chunk = PathChunk(buffer: buffer, pointCount: pointCount, coverOffset: coverOffset, itemCount: members.count,
                               origin: origin, bounds: union, rule: rule, programmable: programmable, triangles: triangles,
-                              nodeCount: nodes, leases: leases)
+                              nodeCount: nodes, leases: leases, members: boundaries)
         built[key] = chunk
         builder.counts.builtChunks += 1
         count(chunk)

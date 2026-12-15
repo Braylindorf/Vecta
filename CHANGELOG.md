@@ -1,5 +1,26 @@
 # Vecta release notes
 
+## 1.1.0 · Build 3 · December 15, 2026
+
+### Faster editing
+
+- Moving large selections is faster, especially when objects are spread out.
+- Vecta frees memory from earlier zoom levels in the background.
+
+### Safer saves
+
+- Save As and Export protect files created or changed while Vecta is writing.
+- Quit waits for saves and exports to finish.
+- Deeply nested groups reopen reliably and stay put with Paste in Place.
+
+### Color and export fixes
+
+- Place and Paste preserve colors across RGB profiles.
+- Rotated gradients keep their angle in SVG exports.
+- SVG artboard exports skip objects entirely outside the artboard.
+- Exported selections keep their clipping masks and opacity.
+- Vecta now uses PrismColor 1.1.0.
+
 ## 1.0.0 · Build 2 · December 14, 2026
 
 The first public version of Vecta is a vector illustration app for Apple silicon

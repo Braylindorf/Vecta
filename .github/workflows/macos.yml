@@ -30,5 +30,8 @@ jobs:
       - name: Run the geometry, tools and file tests without a physical GPU
         timeout-minutes: 5
         run: swift test --disable-automatic-resolution -j 2 --skip-build --no-parallel --filter 'VectaGeometryTests|VectaToolsTests|VectaIOTests'
+      - name: Check save conflicts, export safety and color transfers
+        timeout-minutes: 5
+        run: swift test --disable-automatic-resolution -j 2 --skip-build --no-parallel --filter 'DocumentSafetyTests|SessionFileTests|SessionFileFlowTests|placeConvertsToReceivingProfile|nativePlacementKeepsInkRecipes|copyBetweenWorkingSpaces|finderPasteConvertsEachFile'
       - name: Package and verify the local release
         run: scripts/release.sh
